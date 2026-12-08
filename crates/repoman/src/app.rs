@@ -8,6 +8,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Subscription, Task};
 use repoman_core::client::{Client, EventStream, connect_or_start};
 use repoman_core::diff::{Diff, parse};
+use repoman_core::gor_login::{self, GorLogin};
 use repoman_core::model::{
     DraftFilter, PrChangeKind, PullRequest, Repo, RepoSummary, Source, SourceKind, parse_full_name,
 };
@@ -112,6 +113,12 @@ pub enum Message {
     /// The typed token. `Token` keeps it out of `Debug` output.
     AddSourceToken(Token),
     AddSourceSubmit,
+    /// The logins gor has stored, loaded when the panel opens.
+    GorLoginsLoaded(Result<Vec<GorLogin>, String>),
+    /// A gor login was picked; its token is read next.
+    AddSourceUseGor(GorLogin),
+    /// gor's token for the picked login, or why there is none.
+    AddSourceGorToken(GorLogin, Result<Option<Token>, String>),
     AddSourceDone(Result<Source, String>),
     AddSourceCancel,
     DismissError,
@@ -326,6 +333,45 @@ impl App {
             Message::AddSourceOpen => {
                 self.add_source.open = true;
                 self.add_source.error = None;
+                Task::perform(
+                    async { gor_login::stored_logins().await.map_err(|e| e.to_string()) },
+                    Message::GorLoginsLoaded,
+                )
+            }
+            Message::GorLoginsLoaded(result) => {
+                // A missing or unreadable gor config is not an error here: the
+                // shortcut just is not offered.
+                if self.add_source.open {
+                    self.add_source.gor_logins = result.unwrap_or_default();
+                }
+                Task::none()
+            }
+            Message::AddSourceUseGor(login) => {
+                if self.add_source.submitting {
+                    return Task::none();
+                }
+                self.add_source.error = None;
+                let host = login.host.clone();
+                Task::perform(
+                    async move { gor_login::token_for(&host).await.map_err(|e| e.to_string()) },
+                    move |result| Message::AddSourceGorToken(login.clone(), result),
+                )
+            }
+            Message::AddSourceGorToken(login, result) => {
+                // The panel may have been closed or submitted while the keychain answered.
+                if !self.add_source.open || self.add_source.submitting {
+                    return Task::none();
+                }
+                match result {
+                    Ok(Some(token)) => self.add_source.apply_gor(&login, &token),
+                    Ok(None) => {
+                        self.add_source.error = Some(format!(
+                            "gor has no token for {}; run: gor auth login --hostname {}",
+                            login.host, login.host
+                        ));
+                    }
+                    Err(e) => self.add_source.error = Some(e),
+                }
                 Task::none()
             }
             Message::AddSourceName(name) => {
@@ -1253,6 +1299,104 @@ mod tests {
         let mut a = source_app();
         let _ = a.update(Message::AddSourceKind(SourceKind::Ghes));
         assert_eq!(a.add_source.kind, Some(SourceKind::Ghes));
+    }
+
+    fn gor(host: &str) -> GorLogin {
+        GorLogin {
+            host: host.into(),
+            user: Some("octo".into()),
+        }
+    }
+
+    #[test]
+    fn opening_the_panel_loads_gor_logins() {
+        let mut a = connected_app();
+        let task = a.update(Message::AddSourceOpen);
+        assert_eq!(task.units(), 1);
+        let _ = a.update(Message::GorLoginsLoaded(Ok(vec![gor("github.com")])));
+        assert_eq!(a.add_source.gor_logins, vec![gor("github.com")]);
+    }
+
+    #[test]
+    fn a_failed_gor_lookup_just_offers_no_shortcut() {
+        let mut a = source_app();
+        let _ = a.update(Message::GorLoginsLoaded(Err("unreadable".into())));
+        assert!(a.add_source.gor_logins.is_empty());
+        assert_eq!(a.add_source.error, None);
+    }
+
+    #[test]
+    fn gor_logins_arriving_after_cancel_are_dropped() {
+        let mut a = source_app();
+        let _ = a.update(Message::AddSourceCancel);
+        let _ = a.update(Message::GorLoginsLoaded(Ok(vec![gor("github.com")])));
+        assert!(a.add_source.gor_logins.is_empty());
+    }
+
+    #[test]
+    fn picking_a_gor_login_reads_its_token() {
+        let mut a = source_app();
+        let task = a.update(Message::AddSourceUseGor(gor("github.com")));
+        assert_eq!(task.units(), 1);
+    }
+
+    #[test]
+    fn picking_a_gor_login_while_submitting_does_nothing() {
+        let mut a = source_app();
+        a.add_source.submitting = true;
+        let task = a.update(Message::AddSourceUseGor(gor("github.com")));
+        assert_eq!(task.units(), 0);
+    }
+
+    #[test]
+    fn gor_token_fills_the_form() {
+        let mut a = connected_app();
+        a.add_source.open = true;
+        let _ = a.update(Message::AddSourceGorToken(
+            gor("ghe.example.com"),
+            Ok(Some(Token::new("gor-tok"))),
+        ));
+        assert_eq!(a.add_source.name, "ghe-example-com");
+        assert_eq!(a.add_source.kind, Some(SourceKind::Ghes));
+        assert_eq!(a.add_source.host, "ghe.example.com");
+        assert_eq!(a.add_source.token, "gor-tok");
+    }
+
+    #[test]
+    fn missing_gor_token_names_the_fix() {
+        let mut a = source_app();
+        let _ = a.update(Message::AddSourceGorToken(gor("ghe.example.com"), Ok(None)));
+        let e = a.add_source.error.expect("an error");
+        assert!(
+            e.contains("gor auth login --hostname ghe.example.com"),
+            "{e}"
+        );
+        assert_eq!(a.add_source.token, "ghp_secret123", "typed token is kept");
+    }
+
+    #[test]
+    fn gor_token_arriving_after_cancel_or_submit_is_dropped() {
+        let mut a = source_app();
+        let _ = a.update(Message::AddSourceCancel);
+        let _ = a.update(Message::AddSourceGorToken(
+            gor("github.com"),
+            Ok(Some(Token::new("late"))),
+        ));
+        assert_eq!(a.add_source, AddSourceForm::default());
+
+        let mut a = source_app();
+        a.add_source.submitting = true;
+        let _ = a.update(Message::AddSourceGorToken(
+            gor("github.com"),
+            Ok(Some(Token::new("late"))),
+        ));
+        assert_eq!(a.add_source.token, "ghp_secret123");
+    }
+
+    #[test]
+    fn gor_messages_do_not_debug_print_the_token() {
+        let msg = Message::AddSourceGorToken(gor("github.com"), Ok(Some(Token::new("gor-secret"))));
+        assert!(!format!("{msg:?}").contains("gor-secret"));
     }
 
     fn sample_source(name: &str) -> Source {

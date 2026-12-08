@@ -4,6 +4,7 @@ use std::fmt;
 
 use iced::widget::{button, column, pick_list, row, text, text_input};
 use iced::{Element, Length};
+use repoman_core::gor_login::GorLogin;
 use repoman_core::model::SourceKind;
 use repoman_core::secrets::Token;
 
@@ -27,6 +28,9 @@ pub struct AddSourceForm {
     /// An `AddSource` request is in flight.
     pub submitting: bool,
     pub error: Option<String>,
+    /// Logins stored by `gor auth login`, offered as a shortcut. Loaded when
+    /// the panel opens; empty when there are none.
+    pub gor_logins: Vec<GorLogin>,
 }
 
 // Hand-written so the token never reaches a log or a test failure message.
@@ -41,6 +45,7 @@ impl fmt::Debug for AddSourceForm {
             .field("token", &"<redacted>")
             .field("submitting", &self.submitting)
             .field("error", &self.error)
+            .field("gor_logins", &self.gor_logins)
             .finish()
     }
 }
@@ -56,6 +61,20 @@ pub struct SourceRequest {
 }
 
 impl AddSourceForm {
+    /// Fills the form from a gor login and its token. The name is kept when
+    /// one was already typed; everything else follows the login's host.
+    pub fn apply_gor(&mut self, login: &GorLogin, token: &Token) {
+        let params = login.source_params();
+        if self.name.trim().is_empty() {
+            self.name = login.suggested_name();
+        }
+        self.kind = Some(params.kind);
+        self.host = params.host.unwrap_or_default();
+        self.api_url = params.api_url.unwrap_or_default();
+        self.token = token.expose().to_owned();
+        self.error = None;
+    }
+
     /// Whether the host field applies to the chosen kind.
     pub fn shows_host(&self) -> bool {
         self.kind == Some(SourceKind::Ghes)
@@ -144,6 +163,21 @@ pub fn view(form: &AddSourceForm) -> Element<'_, Message> {
                 .on_press(Message::AddSourceCancel),
         );
     let mut panel = column![fields].spacing(8);
+    if !form.gor_logins.is_empty() {
+        let mut logins = row![text("Reuse a gor login:")]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+        for login in &form.gor_logins {
+            let label = match &login.user {
+                Some(user) => format!("{} ({user})", login.host),
+                None => login.host.clone(),
+            };
+            logins = logins.push(button(text(label)).style(button::secondary).on_press_maybe(
+                (!form.submitting).then(|| Message::AddSourceUseGor(login.clone())),
+            ));
+        }
+        panel = panel.push(logins);
+    }
     if let Some(e) = &form.error {
         panel = panel.push(text(e).style(text::danger));
     }
@@ -218,6 +252,60 @@ mod tests {
         let mut form = filled(SourceKind::GitHub);
         form.kind = None;
         assert!(form.request().is_err());
+    }
+
+    fn login(host: &str) -> GorLogin {
+        GorLogin {
+            host: host.into(),
+            user: Some("octo".into()),
+        }
+    }
+
+    #[test]
+    fn gor_login_for_github_com_fills_a_plain_github_source() {
+        let mut form = AddSourceForm {
+            host: "stale.example.com".into(),
+            api_url: "https://stale/".into(),
+            error: Some("old".into()),
+            ..AddSourceForm::default()
+        };
+        form.apply_gor(&login("github.com"), &Token::new("gor-tok"));
+        assert_eq!(form.name, "github");
+        assert_eq!(form.kind, Some(SourceKind::GitHub));
+        assert_eq!((form.host.as_str(), form.api_url.as_str()), ("", ""));
+        assert_eq!(form.token, "gor-tok");
+        assert_eq!(form.error, None);
+        let req = form.request().unwrap();
+        assert_eq!((req.host, req.api_url), (None, None));
+    }
+
+    #[test]
+    fn gor_login_for_a_ghes_host_fills_kind_and_host() {
+        let mut form = AddSourceForm::default();
+        form.apply_gor(&login("ghe.example.com"), &Token::new("t"));
+        assert_eq!(form.kind, Some(SourceKind::Ghes));
+        let req = form.request().unwrap();
+        assert_eq!(req.name, "ghe-example-com");
+        assert_eq!(req.host.as_deref(), Some("ghe.example.com"));
+        assert_eq!(req.api_url, None);
+    }
+
+    #[test]
+    fn gor_login_for_a_data_residency_host_sends_the_api_url() {
+        let mut form = AddSourceForm::default();
+        form.apply_gor(&login("acme.ghe.com"), &Token::new("t"));
+        let req = form.request().unwrap();
+        assert_eq!(req.api_url.as_deref(), Some("https://api.acme.ghe.com/"));
+    }
+
+    #[test]
+    fn a_typed_name_survives_picking_a_gor_login() {
+        let mut form = AddSourceForm {
+            name: "mine".into(),
+            ..AddSourceForm::default()
+        };
+        form.apply_gor(&login("github.com"), &Token::new("t"));
+        assert_eq!(form.name, "mine");
     }
 
     #[test]
