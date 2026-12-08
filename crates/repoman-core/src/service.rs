@@ -155,10 +155,22 @@ impl Service {
         let _ = self.poll.send(cmd);
     }
 
+    fn cached_client(&self, source_id: i64) -> Option<GitHub> {
+        self.clients().get(&source_id).cloned()
+    }
+
     /// The cached client for a source, or a new one from the stored URL and token.
+    ///
+    /// A cache miss holds `source_lock` while it reads the token, so a
+    /// `SetToken` or `RemoveSource` cannot land between the read and the
+    /// insert and leave a client with the old token cached.
     pub async fn github_for(&self, source_id: i64) -> Result<GitHub, ApiError> {
-        if let Some(gh) = self.clients().get(&source_id) {
-            return Ok(gh.clone());
+        if let Some(gh) = self.cached_client(source_id) {
+            return Ok(gh);
+        }
+        let _guard = self.source_lock.lock().await;
+        if let Some(gh) = self.cached_client(source_id) {
+            return Ok(gh);
         }
         let source = self.store().source(source_id)?.ok_or_else(|| {
             err(
@@ -176,7 +188,8 @@ impl Service {
             )
         })?;
         let gh = GitHub::new(source.api_url, token).map_err(|e| api_error(e, &source.name))?;
-        Ok(self.clients().entry(source_id).or_insert(gh).clone())
+        self.clients().insert(source_id, gh.clone());
+        Ok(gh)
     }
 
     async fn token_set(&self, source: &str, token: Token) -> Result<(), ApiError> {
@@ -296,8 +309,9 @@ impl Service {
             GitHub::new(source.api_url.clone(), token.clone()).map_err(|e| api_error(e, name))?;
         let login = gh.current_user().await.map_err(|e| api_error(e, name))?;
         self.token_set(name, token).await?;
-        self.store().set_source_login(source.id, &login)?;
+        // Drop the old client before anything else can fail.
         self.clients().remove(&source.id);
+        self.store().set_source_login(source.id, &login)?;
         self.request_poll(PollCommand::All);
         self.emit(Event::SourcesChanged);
         let source = self.source_named(name)?;
@@ -307,18 +321,22 @@ impl Service {
     async fn remove_source(&self, name: &str) -> Result<ResponseBody, ApiError> {
         let _guard = self.source_lock.lock().await;
         let source = self.source_named(name)?;
-        let repo_ids: Vec<i64> = self
-            .store()
-            .repos()?
-            .into_iter()
-            .filter(|r| r.source_id == source.id)
-            .map(|r| r.id)
-            .collect();
-        self.store().delete_source(source.id)?;
+        // One guard, so no repo can be added between the read and the delete.
+        let repo_ids: Vec<i64> = {
+            let store = self.store();
+            let ids = store
+                .repos()?
+                .into_iter()
+                .filter(|r| r.source_id == source.id)
+                .map(|r| r.id)
+                .collect();
+            store.delete_source(source.id)?;
+            ids
+        };
+        self.clients().remove(&source.id);
         // The row is gone either way, so finish the cleanup before reporting
         // a token store failure.
         let deleted = self.token_delete(name).await;
-        self.clients().remove(&source.id);
         for id in &repo_ids {
             self.request_poll(PollCommand::Removed(*id));
         }
@@ -430,14 +448,14 @@ mod tests {
     use super::*;
     use crate::model::{DraftFilter, SourceKind};
     use crate::protocol::{ErrorKind, Event, Request, ResponseBody};
-    use crate::secrets::{MemoryTokenStore, Token, TokenStore};
-    use crate::store::{PullInput, Store};
+    use crate::secrets::{MemoryTokenStore, SecretsError, Token, TokenStore};
+    use crate::store::{NewSource, PullInput, Store};
     use crate::testing::{repo_json, user_json};
     use chrono::Utc;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::mpsc;
-    use wiremock::matchers::{any, method, path};
+    use wiremock::matchers::{any, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     async fn setup() -> (
@@ -627,6 +645,196 @@ mod tests {
         assert_eq!(tokens.get("gh").unwrap().unwrap().expose(), "t2");
         assert_eq!(rx.try_recv(), Ok(PollCommand::All));
         assert_eq!(ev.try_recv(), Ok(Event::SourcesChanged));
+    }
+
+    /// A token store that can block one `get` or one `set` until released.
+    /// A gated `get` reads the token first, so it returns the value from
+    /// before any write that lands while it waits.
+    #[derive(Default)]
+    struct GatedTokens {
+        inner: MemoryTokenStore,
+        gate_get: std::sync::atomic::AtomicBool,
+        gate_set: std::sync::atomic::AtomicBool,
+        gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl GatedTokens {
+        /// Arms the gate; returns (entered, release) for the test side.
+        fn arm(
+            &self,
+            on_get: bool,
+        ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (etx, erx) = std::sync::mpsc::channel();
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            *self.gate.lock().unwrap() = Some((etx, rrx));
+            let flag = if on_get {
+                &self.gate_get
+            } else {
+                &self.gate_set
+            };
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            (erx, rtx)
+        }
+
+        fn wait(&self) {
+            let (etx, rrx) = self.gate.lock().unwrap().take().unwrap();
+            etx.send(()).unwrap();
+            rrx.recv().unwrap();
+        }
+    }
+
+    impl TokenStore for GatedTokens {
+        fn set(&self, source: &str, token: &Token) -> Result<(), SecretsError> {
+            self.inner.set(source, token)?;
+            if self
+                .gate_set
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.wait();
+            }
+            Ok(())
+        }
+        fn get(&self, source: &str) -> Result<Option<Token>, SecretsError> {
+            let t = self.inner.get(source)?;
+            if self
+                .gate_get
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.wait();
+            }
+            Ok(t)
+        }
+        fn delete(&self, source: &str) -> Result<(), SecretsError> {
+            self.inner.delete(source)
+        }
+    }
+
+    async fn wait_entered(erx: std::sync::mpsc::Receiver<()>) {
+        tokio::task::spawn_blocking(move || erx.recv().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// Mounts `/user` answering only for `Bearer {token}`.
+    async fn mock_user_for(gh: &MockServer, token: &str, login: &str) {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user_json(login)))
+            .mount(gh)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn requests_after_set_token_use_the_new_token() {
+        let (gh, svc, _tokens, _rx) = setup().await;
+        mock_user(&gh, "octo").await;
+        svc.handle(add_source("gh", &gh.uri(), "t1")).await.unwrap();
+        gh.reset().await;
+        mock_user_for(&gh, "t2", "octo2").await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets"))
+            .and(header("authorization", "Bearer t2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(repo_json("acme", "widgets")))
+            .mount(&gh)
+            .await;
+        svc.handle(Request::SetToken {
+            name: "gh".into(),
+            token: Token::new("t2"),
+        })
+        .await
+        .unwrap();
+        svc.handle(add_repo("gh", "acme/widgets")).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_token_during_a_token_read_does_not_cache_the_old_token() {
+        let gh = MockServer::start().await;
+        let tokens = Arc::new(GatedTokens::default());
+        tokens.inner.set("gh", &Token::new("t1")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let src = store
+            .insert_source(
+                &NewSource {
+                    name: "gh".into(),
+                    kind: SourceKind::GitHub,
+                    api_url: gh.uri().parse().unwrap(),
+                },
+                "octo",
+            )
+            .unwrap();
+        let (svc, _rx) = Service::new(store, tokens.clone());
+        mock_user_for(&gh, "t2", "octo2").await;
+
+        // A cache miss reads t1, then waits while SetToken runs.
+        let (erx, release) = tokens.arm(true);
+        let s = Arc::clone(&svc);
+        let read = tokio::spawn(async move { s.github_for(src.id).await.map(|_| ()) });
+        wait_entered(erx).await;
+        let s = Arc::clone(&svc);
+        let set = tokio::spawn(async move {
+            s.handle(Request::SetToken {
+                name: "gh".into(),
+                token: Token::new("t2"),
+            })
+            .await
+        });
+        // Give SetToken the chance to finish first, as it could before the fix.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release.send(()).unwrap();
+        read.await.unwrap().unwrap();
+        set.await.unwrap().unwrap();
+
+        let gh_client = svc.github_for(src.id).await.unwrap();
+        let login = gh_client.current_user().await;
+        assert_eq!(login.as_deref().ok(), Some("octo2"), "{login:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_token_drops_cached_client_even_if_login_update_fails() {
+        let gh = MockServer::start().await;
+        let tokens = Arc::new(GatedTokens::default());
+        let (svc, _rx) = Service::new(Store::open_in_memory().unwrap(), tokens.clone());
+        mock_user(&gh, "octo").await;
+        let ResponseBody::Source(src) =
+            svc.handle(add_source("gh", &gh.uri(), "t1")).await.unwrap()
+        else {
+            panic!("expected Source");
+        };
+        // The row disappears while the new token is being stored.
+        let (erx, release) = tokens.arm(false);
+        let s = Arc::clone(&svc);
+        let set = tokio::spawn(async move {
+            s.handle(Request::SetToken {
+                name: "gh".into(),
+                token: Token::new("t2"),
+            })
+            .await
+        });
+        wait_entered(erx).await;
+        svc.store().delete_source(src.id).unwrap();
+        release.send(()).unwrap();
+        let err = set.await.unwrap().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{err:?}");
+        // The cache holds no client built with the old token.
+        let err = svc.github_for(src.id).await.map(|_| ()).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn remove_source_drops_cached_client() {
+        let (gh, svc, _tokens, _rx) = setup().await;
+        let repo = seed(&gh, &svc).await;
+        svc.github_for(repo.source_id).await.unwrap();
+        svc.handle(Request::RemoveSource { name: "gh".into() })
+            .await
+            .unwrap();
+        let err = svc
+            .github_for(repo.source_id)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound, "{err:?}");
     }
 
     #[tokio::test]
