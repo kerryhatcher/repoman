@@ -21,14 +21,33 @@ pub struct AddRepoForm {
     pub error: Option<String>,
 }
 
+const ADD_SOURCE_HINT: &str =
+    "Add a source first: `repoman-cli source add <name> --kind github|emu|ghes`";
+
+/// What the panel says when there are no sources to pick from.
+#[derive(Debug, PartialEq)]
+enum EmptyNotice<'a> {
+    /// A load or connection error, which must not be hidden by the hint.
+    Error(&'a str),
+    AddSource,
+}
+
+fn empty_notice(form: &AddRepoForm) -> EmptyNotice<'_> {
+    match &form.error {
+        Some(e) => EmptyNotice::Error(e),
+        None => EmptyNotice::AddSource,
+    }
+}
+
 pub fn view(form: &AddRepoForm) -> Element<'_, Message> {
     if form.sources.is_empty() {
-        return column![
-            text("Add a source first: `repoman-cli source add <name> --kind github|emu|ghes`"),
-            button("Cancel").on_press(Message::AddRepoCancel),
-        ]
-        .spacing(8)
-        .into();
+        let notice = match empty_notice(form) {
+            EmptyNotice::Error(e) => text(e).style(text::danger),
+            EmptyNotice::AddSource => text(ADD_SOURCE_HINT),
+        };
+        return column![notice, button("Cancel").on_press(Message::AddRepoCancel)]
+            .spacing(8)
+            .into();
     }
     let names: Vec<String> = form.sources.iter().map(|s| s.name.clone()).collect();
     let label = if form.submitting { "Adding…" } else { "Add" };
@@ -52,4 +71,28 @@ pub fn view(form: &AddRepoForm) -> Element<'_, Message> {
         panel = panel.push(text(e).style(text::danger));
     }
     panel.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_panel_shows_the_error_instead_of_the_hint() {
+        let form = AddRepoForm {
+            open: true,
+            error: Some("service down".into()),
+            ..AddRepoForm::default()
+        };
+        assert_eq!(empty_notice(&form), EmptyNotice::Error("service down"));
+    }
+
+    #[test]
+    fn empty_panel_without_error_shows_the_hint() {
+        let form = AddRepoForm {
+            open: true,
+            ..AddRepoForm::default()
+        };
+        assert_eq!(empty_notice(&form), EmptyNotice::AddSource);
+    }
 }

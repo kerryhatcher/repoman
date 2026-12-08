@@ -941,6 +941,24 @@ mod tests {
     }
 
     #[test]
+    fn sources_load_error_is_kept_with_zero_sources() {
+        let mut a = connected_app();
+        let _ = a.update(Message::AddRepoOpen);
+        let _ = a.update(Message::AddRepoSources(Err("daemon down".into())));
+        assert!(a.add_repo.sources.is_empty());
+        assert_eq!(a.add_repo.error.as_deref(), Some("daemon down"));
+    }
+
+    #[test]
+    fn open_without_client_sets_not_connected_error() {
+        let mut a = connected_app();
+        a.client = None;
+        let _ = a.update(Message::AddRepoOpen);
+        assert!(a.add_repo.open);
+        assert!(a.add_repo.error.is_some());
+    }
+
+    #[test]
     fn open_and_cancel_toggle_panel() {
         let mut a = connected_app();
         let _ = a.update(Message::AddRepoOpen);
