@@ -1,24 +1,11 @@
-use iced::Element;
-use iced::widget::{center, text};
+mod app;
+mod screens;
 
-#[derive(Default)]
-struct App;
-
-#[derive(Debug, Clone)]
-enum Message {}
-
-impl App {
-    fn update(&mut self, message: Message) {
-        match message {}
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        center(text(repoman_core::greeting()).size(32)).into()
-    }
-}
+use app::App;
 
 fn main() -> iced::Result {
-    iced::application(App::default, App::update, App::view)
+    iced::application(App::new, App::update, App::view)
+        .subscription(App::subscription)
         .title("repoman")
         .run()
 }
