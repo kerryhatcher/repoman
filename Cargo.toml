@@ -21,6 +21,9 @@ directories = "6"
 rusqlite = { version = "0.43", features = ["bundled", "chrono", "fallible_uint"] }
 keyring = "4"
 tempfile = "3"
+reqwest = { version = "0.13", features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
+wiremock = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

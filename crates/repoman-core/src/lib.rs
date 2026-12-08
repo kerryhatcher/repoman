@@ -1,9 +1,12 @@
 //! Core library for repoman.
 
+pub mod github;
 pub mod model;
 pub mod paths;
 pub mod secrets;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 
 /// Returns the greeting shown by the CLI.
 pub fn greeting() -> &'static str {

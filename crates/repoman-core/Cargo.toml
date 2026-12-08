@@ -16,9 +16,18 @@ chrono.workspace = true
 directories.workspace = true
 rusqlite.workspace = true
 keyring.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+wiremock = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[features]
+test-support = ["dep:wiremock", "dep:tempfile"]
 
 [dev-dependencies]
+wiremock.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
