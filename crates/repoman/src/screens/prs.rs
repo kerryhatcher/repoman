@@ -73,8 +73,9 @@ fn pr_row(pr: &PullRequest, now: chrono::DateTime<Utc>) -> Element<'_, Message> 
     line = line
         .push(text(&pr.head_sha[..pr.head_sha.len().min(7)]).width(70))
         .push(text(relative_time(pr.updated_at, now)).width(90));
-    container(line)
-        .padding(6)
-        .style(container::bordered_box)
+    button(container(line).padding(6))
+        .width(Length::Fill)
+        .style(button::secondary)
+        .on_press(Message::OpenPr(pr.repo_id, pr.number))
         .into()
 }

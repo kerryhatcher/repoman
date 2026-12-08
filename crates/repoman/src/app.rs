@@ -1,12 +1,14 @@
 //! Application state, messages and the update loop.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use iced::futures::{SinkExt, Stream};
 use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Subscription, Task};
 use repoman_core::client::{Client, connect_or_start};
-use repoman_core::model::{DraftFilter, PullRequest, RepoSummary};
+use repoman_core::diff::{Diff, parse};
+use repoman_core::model::{DraftFilter, PrChangeKind, PullRequest, RepoSummary};
 use repoman_core::paths::Paths;
 use repoman_core::protocol::Event;
 
@@ -15,11 +17,24 @@ use crate::screens;
 /// How long the event stream waits before reconnecting.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
+/// Files with more diff lines than this start collapsed.
+const COLLAPSE_OVER_LINES: usize = 400;
+
 /// Which screen is showing.
 #[derive(Debug, Clone)]
 pub enum Screen {
     Repos,
     Prs { repo_id: i64 },
+    Pr { repo_id: i64, number: u64 },
+}
+
+/// The open PR's diff.
+#[derive(Debug, Clone)]
+pub enum DiffState {
+    NotLoaded,
+    Loading,
+    Loaded(Diff),
+    Failed(String),
 }
 
 /// The state of the link to the daemon.
@@ -41,6 +56,11 @@ pub struct App {
     pub repos_loading: bool,
     pub prs: Vec<PullRequest>,
     pub prs_loading: bool,
+    /// The open PR, once loaded.
+    pub pr: Option<PullRequest>,
+    pub diff: DiffState,
+    /// Indexes of the diff files that are collapsed.
+    pub collapsed: HashSet<usize>,
     pub error: Option<String>,
 }
 
@@ -54,6 +74,14 @@ pub enum Message {
     OpenRepo(i64),
     /// The PRs of one repo (by id) finished loading.
     PrsLoaded(i64, Result<Vec<PullRequest>, String>),
+    /// Open one PR: repo id and PR number.
+    OpenPr(i64, u64),
+    /// The PR keyed by `(repo_id, number)` finished loading.
+    PrLoaded((i64, u64), Result<PullRequest, String>),
+    /// The raw diff of the PR keyed by `(repo_id, number)` finished loading.
+    DiffLoaded((i64, u64), Result<String, String>),
+    /// Collapse or expand the diff file at this index.
+    ToggleFile(usize),
     Back,
     Refresh,
     Refreshed(Result<(), String>),
@@ -72,6 +100,9 @@ impl App {
             repos_loading: false,
             prs: Vec::new(),
             prs_loading: false,
+            pr: None,
+            diff: DiffState::NotLoaded,
+            collapsed: HashSet::new(),
             error: None,
         };
         let connect = Task::perform(
@@ -131,17 +162,62 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Back => {
-                match self.screen {
-                    Screen::Prs { .. } => {
-                        self.screen = Screen::Repos;
-                        self.prs.clear();
-                        self.prs_loading = false;
-                    }
-                    Screen::Repos => {}
+            Message::OpenPr(repo_id, number) => {
+                self.screen = Screen::Pr { repo_id, number };
+                self.close_pr();
+                Task::batch([self.load_pr(), self.load_diff()])
+            }
+            Message::PrLoaded(key, result) => {
+                if self.open_pr() != Some(key) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(pr) => self.pr = Some(pr),
+                    Err(e) => self.error = Some(e),
                 }
                 Task::none()
             }
+            Message::DiffLoaded(key, result) => {
+                if self.open_pr() != Some(key) {
+                    return Task::none();
+                }
+                self.diff = match result {
+                    Ok(raw) => {
+                        let diff = parse(&raw);
+                        self.collapsed = diff
+                            .files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.line_count() > COLLAPSE_OVER_LINES)
+                            .map(|(i, _)| i)
+                            .collect();
+                        DiffState::Loaded(diff)
+                    }
+                    Err(e) => DiffState::Failed(e),
+                };
+                Task::none()
+            }
+            Message::ToggleFile(index) => {
+                if !self.collapsed.remove(&index) {
+                    self.collapsed.insert(index);
+                }
+                Task::none()
+            }
+            Message::Back => match self.screen {
+                Screen::Pr { repo_id, .. } => {
+                    self.screen = Screen::Prs { repo_id };
+                    self.close_pr();
+                    // The list ignored events while the PR was open.
+                    self.load_prs()
+                }
+                Screen::Prs { .. } => {
+                    self.screen = Screen::Repos;
+                    self.prs.clear();
+                    self.prs_loading = false;
+                    Task::none()
+                }
+                Screen::Repos => Task::none(),
+            },
             Message::Refresh => match self.client.clone() {
                 Some(client) => Task::perform(
                     async move { client.refresh(None).await.map_err(|e| e.to_string()) },
@@ -175,24 +251,40 @@ impl App {
                 }
                 self.stream_up = true;
                 self.connection = Connection::Connected;
-                Task::batch([self.load_repos(), self.load_prs()])
+                Task::batch([
+                    self.load_repos(),
+                    self.load_prs(),
+                    self.load_pr(),
+                    self.load_diff(),
+                ])
             }
             Event::RepoRemoved { repo_id } => {
-                if matches!(self.screen, Screen::Prs { repo_id: open } if open == repo_id) {
+                let open = match self.screen {
+                    Screen::Prs { repo_id } | Screen::Pr { repo_id, .. } => Some(repo_id),
+                    Screen::Repos => None,
+                };
+                if open == Some(repo_id) {
                     self.screen = Screen::Repos;
                     self.prs.clear();
                     self.prs_loading = false;
+                    self.close_pr();
                 }
                 self.load_repos()
             }
             Event::SourcesChanged | Event::RepoChanged { .. } => self.load_repos(),
-            Event::PrChanged { change } => {
-                if matches!(self.screen, Screen::Prs { repo_id } if repo_id == change.repo_id) {
-                    self.load_prs()
-                } else {
-                    Task::none()
+            Event::PrChanged { change } => match self.screen {
+                Screen::Prs { repo_id } if repo_id == change.repo_id => self.load_prs(),
+                Screen::Pr { repo_id, number }
+                    if repo_id == change.repo_id && number == change.number =>
+                {
+                    if matches!(change.kind, PrChangeKind::HeadMoved { .. }) {
+                        Task::batch([self.load_pr(), self.load_diff()])
+                    } else {
+                        self.load_pr()
+                    }
                 }
-            }
+                _ => Task::none(),
+            },
             Event::PollFailed { .. } => Task::none(),
         }
     }
@@ -226,10 +318,57 @@ impl App {
         )
     }
 
+    /// The `(repo_id, number)` of the open PR, if the PR screen is showing.
+    fn open_pr(&self) -> Option<(i64, u64)> {
+        match self.screen {
+            Screen::Pr { repo_id, number } => Some((repo_id, number)),
+            _ => None,
+        }
+    }
+
+    /// Forgets the open PR's data.
+    fn close_pr(&mut self) {
+        self.pr = None;
+        self.diff = DiffState::NotLoaded;
+        self.collapsed.clear();
+    }
+
+    /// Fetches the open PR. Does nothing unless the PR screen is showing.
+    fn load_pr(&self) -> Task<Message> {
+        let (Some(key), Some(client)) = (self.open_pr(), self.client.clone()) else {
+            return Task::none();
+        };
+        let (repo_id, number) = key;
+        Task::perform(
+            async move { client.pr(repo_id, number).await.map_err(|e| e.to_string()) },
+            move |result| Message::PrLoaded(key, result),
+        )
+    }
+
+    /// Fetches the open PR's diff, marking it as loading until `DiffLoaded`.
+    /// Does nothing unless the PR screen is showing.
+    fn load_diff(&mut self) -> Task<Message> {
+        let (Some(key), Some(client)) = (self.open_pr(), self.client.clone()) else {
+            return Task::none();
+        };
+        self.diff = DiffState::Loading;
+        let (repo_id, number) = key;
+        Task::perform(
+            async move {
+                client
+                    .diff(repo_id, number)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::DiffLoaded(key, result),
+        )
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let screen = match &self.screen {
             Screen::Repos => screens::repos::view(self),
             Screen::Prs { repo_id } => screens::prs::view(self, *repo_id),
+            Screen::Pr { number, .. } => screens::pr::view(self, *number),
         };
         let mut page = column![].spacing(12).padding(16);
         if let Some(e) = &self.error {
@@ -303,6 +442,9 @@ mod tests {
             repos_loading: false,
             prs: Vec::new(),
             prs_loading: false,
+            pr: None,
+            diff: DiffState::NotLoaded,
+            collapsed: HashSet::new(),
             error: None,
         }
     }
@@ -326,6 +468,152 @@ mod tests {
             closed_at: None,
             merged_at: None,
         }
+    }
+
+    /// A diff whose file 0 has 3 lines and file 1 has 450 added lines.
+    fn two_file_diff() -> String {
+        let mut raw = String::from(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n ctx\n-old\n+new\n",
+        );
+        raw.push_str("diff --git a/big.rs b/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/big.rs\n@@ -0,0 +1,450 @@\n");
+        for i in 0..450 {
+            raw.push_str(&format!("+line {i}\n"));
+        }
+        raw
+    }
+
+    fn pr_screen_app() -> App {
+        let mut a = connected_app();
+        a.screen = Screen::Pr {
+            repo_id: 4,
+            number: 1,
+        };
+        a.diff = DiffState::Loading;
+        a
+    }
+
+    #[test]
+    fn opening_pr_loads_pr_and_diff() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        a.collapsed.insert(3);
+        let _ = a.update(Message::OpenPr(4, 1));
+        assert!(matches!(
+            a.screen,
+            Screen::Pr {
+                repo_id: 4,
+                number: 1
+            }
+        ));
+        assert!(matches!(a.diff, DiffState::Loading));
+        assert!(a.pr.is_none() && a.collapsed.is_empty());
+    }
+
+    #[test]
+    fn pr_loaded_is_stored() {
+        let mut a = pr_screen_app();
+        let _ = a.update(Message::PrLoaded((4, 1), Ok(sample_pr(4))));
+        assert_eq!(a.pr.as_ref().map(|p| p.number), Some(1));
+        let _ = a.update(Message::PrLoaded((4, 1), Err("gone".into())));
+        assert_eq!(a.error.as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn large_files_start_collapsed() {
+        let mut a = pr_screen_app();
+        let _ = a.update(Message::DiffLoaded((4, 1), Ok(two_file_diff())));
+        let DiffState::Loaded(diff) = &a.diff else {
+            panic!("diff not loaded: {:?}", a.diff);
+        };
+        assert_eq!(diff.files.len(), 2);
+        assert_eq!(a.collapsed, HashSet::from([1]));
+    }
+
+    #[test]
+    fn toggle_file_flips_collapse() {
+        let mut a = pr_screen_app();
+        assert!(a.collapsed.is_empty());
+        let _ = a.update(Message::ToggleFile(0));
+        assert_eq!(a.collapsed, HashSet::from([0]));
+        let _ = a.update(Message::ToggleFile(0));
+        assert!(a.collapsed.is_empty());
+    }
+
+    #[test]
+    fn back_from_pr_returns_to_pr_grid() {
+        let mut a = pr_screen_app();
+        a.pr = Some(sample_pr(4));
+        let _ = a.update(Message::Back);
+        assert!(matches!(a.screen, Screen::Prs { repo_id: 4 }));
+        assert!(a.prs_loading);
+        assert!(a.pr.is_none() && matches!(a.diff, DiffState::NotLoaded));
+    }
+
+    #[test]
+    fn head_moved_reloads_diff() {
+        let mut a = pr_screen_app();
+        a.diff = DiffState::Loaded(repoman_core::diff::parse(&two_file_diff()));
+        let change = PrChange {
+            repo_id: 4,
+            number: 1,
+            kind: PrChangeKind::HeadMoved {
+                from: "a".into(),
+                to: "b".into(),
+            },
+        };
+        let _ = a.update(Message::Event(Event::PrChanged { change }));
+        assert!(matches!(a.diff, DiffState::Loading));
+    }
+
+    #[test]
+    fn other_change_to_open_pr_keeps_diff() {
+        let mut a = pr_screen_app();
+        a.diff = DiffState::Loaded(repoman_core::diff::parse(&two_file_diff()));
+        let change = PrChange {
+            repo_id: 4,
+            number: 1,
+            kind: PrChangeKind::Updated,
+        };
+        let _ = a.update(Message::Event(Event::PrChanged { change }));
+        assert!(matches!(a.diff, DiffState::Loaded(_)));
+    }
+
+    #[test]
+    fn resync_on_pr_screen_reloads_pr_and_diff() {
+        let mut a = pr_screen_app();
+        a.diff = DiffState::Loaded(repoman_core::diff::parse(&two_file_diff()));
+        let _ = a.update(Message::Event(Event::Resync));
+        assert!(matches!(a.diff, DiffState::Loading));
+        assert!(a.repos_loading);
+    }
+
+    #[test]
+    fn removing_repo_from_pr_screen_returns_to_grid() {
+        let mut a = pr_screen_app();
+        let _ = a.update(Message::Event(Event::RepoRemoved { repo_id: 4 }));
+        assert!(matches!(a.screen, Screen::Repos));
+        assert!(matches!(a.diff, DiffState::NotLoaded));
+    }
+
+    #[test]
+    fn diff_too_large_shows_message() {
+        let mut a = pr_screen_app();
+        let msg =
+            "diff too large for GitHub to return; open https://github.com/acme/widgets/pull/1";
+        let _ = a.update(Message::DiffLoaded((4, 1), Err(msg.into())));
+        let DiffState::Failed(shown) = &a.diff else {
+            panic!("diff not failed: {:?}", a.diff);
+        };
+        assert!(shown.contains("https://github.com/acme/widgets/pull/1"));
+    }
+
+    #[test]
+    fn stale_diff_response_is_dropped() {
+        let mut a = pr_screen_app();
+        let _ = a.update(Message::DiffLoaded((4, 2), Ok(two_file_diff())));
+        assert!(matches!(a.diff, DiffState::Loading));
+        let _ = a.update(Message::PrLoaded((4, 2), Ok(sample_pr(4))));
+        assert!(a.pr.is_none());
     }
 
     #[test]
