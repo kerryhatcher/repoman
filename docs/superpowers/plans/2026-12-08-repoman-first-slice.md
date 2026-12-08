@@ -82,7 +82,7 @@ git commit -m "Add repoman-mcp stdio server crate"
   - `enum PrState { Open, Closed, Merged }`, serde lowercase
   - `struct PullRequest { repo_id: i64, number: u64, title: String, author: String, state: PrState, draft: bool, head_sha: String, head_ref: String, base_ref: String, body: Option<String>, html_url: String, created_at: DateTime<Utc>, updated_at: DateTime<Utc>, closed_at: Option<DateTime<Utc>>, merged_at: Option<DateTime<Utc>> }`
   - `enum DraftFilter { #[default] Ready, Draft, Both }` (also `Copy, Eq, Default`), `fn matches(self, draft: bool) -> bool`, `FromStr`/`Display` as `"ready" | "draft" | "both"`, and `const ALL: [DraftFilter; 3]`
-  - `struct RepoSummary { repo: Repo, open_ready: u32, open_draft: u32 }` with `fn open_count(&self, filter: DraftFilter) -> u32`
+  - `struct RepoSummary { repo: Repo, open_ready: u32, open_draft: u32 }` with `fn open_count(&self, filter: DraftFilter) -> u32`, and `fn total_open(summaries: &[RepoSummary], filter: DraftFilter) -> u32` (the sum, used by `repoman-cli status` in Task 17)
   - `enum PrChangeKind { Opened, HeadMoved { from: String, to: String }, DraftChanged { draft: bool }, Updated, Merged, Closed }` and `struct PrChange { repo_id: i64, number: u64, kind: PrChangeKind }`
   - `fn api_url_for(kind: SourceKind, host: Option<&str>, override_url: Option<&str>) -> Result<Url, ModelError>`
   - `fn validate_source_name(name: &str) -> Result<(), ModelError>`
@@ -131,6 +131,7 @@ git commit -m "Add repoman-mcp stdio server crate"
 #[test] fn summary_counts_follow_filter() {
     let s = RepoSummary { repo: sample_repo(), open_ready: 3, open_draft: 2 };
     assert_eq!((s.open_count(DraftFilter::Ready), s.open_count(DraftFilter::Draft), s.open_count(DraftFilter::Both)), (3, 2, 5));
+    assert_eq!(total_open(&[s.clone(), s], DraftFilter::Ready), 6);
 }
 #[test] fn source_kind_serialises_lowercase() {
     assert_eq!(serde_json::to_string(&SourceKind::Ghes).unwrap(), "\"ghes\"");
@@ -161,7 +162,7 @@ cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace 
   && git add Cargo.toml Cargo.lock crates/repoman-core && git commit -m "core: add source, repo and PR model types"
 ```
 
-Later tasks use the same chain: lint, test, a registry grep that must find nothing, then add and commit.
+Later tasks use the same chain: lint, test, a registry grep that must find nothing, then `git add` every path in that task's **Files** list (plus `Cargo.lock` when a manifest changed) and commit. Do not reuse this task's `git add` paths verbatim: later tasks touch `crates/repoman-service`, `crates/repoman-cli`, `crates/repoman`, `AGENTS.md` and `justfile`.
 
 ---
 
@@ -218,7 +219,7 @@ Do not unit-test `from_env` with `set_var`, because it is `unsafe` in edition 20
 ### Task 4: Store with migrations, sources and repos
 
 **Files:**
-- Modify: `Cargo.toml` (`rusqlite = { version = "0.43", features = ["bundled", "chrono"] }`)
+- Modify: `Cargo.toml` (`rusqlite = { version = "0.43", features = ["bundled", "chrono", "fallible_uint"] }`. `fallible_uint` gives `u64` a `ToSql` impl, which 0.43 gates behind that feature, so PR `number: u64` binds directly in Task 5.)
 - Modify: `crates/repoman-core/Cargo.toml`
 - Create: `crates/repoman-core/migrations/0001_init.sql`
 - Create: `crates/repoman-core/src/store/mod.rs`, `crates/repoman-core/src/store/migrate.rs`, `crates/repoman-core/src/store/sources.rs`, `crates/repoman-core/src/store/repos.rs`
@@ -397,7 +398,8 @@ CREATE INDEX pull_requests_open ON pull_requests (repo_id, state, draft);
     let sum = &s.repo_summaries().unwrap()[0];
     assert_eq!((sum.open_ready, sum.open_draft), (1, 1));
 }
-#[test] fn repos_with_no_prs_still_summarised() { /* one repo, no pulls → one summary, counts 0/0 */ }```
+#[test] fn repos_with_no_prs_still_summarised() { /* one repo, no pulls → one summary, counts 0/0 */ }
+```
 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman-core store::pulls`
 - [ ] **Step 3: Implement `pulls.rs`**
@@ -525,7 +527,7 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
 - Produces:
   - `struct Pull { number: u64, title: String, author: String, state: String, draft: bool, head_sha: String, head_ref: String, base_ref: String, body: Option<String>, html_url: String, created_at: DateTime<Utc>, updated_at: DateTime<Utc>, closed_at: Option<DateTime<Utc>>, merged_at: Option<DateTime<Utc>> }`, deserialized from GitHub JSON through a private wire struct, and `impl From<&Pull> for PullInput`
   - `enum Conditional<T> { NotModified, Modified { value: T, etag: Option<String> } }`
-  - `async fn list_open_pulls(&self, owner: &str, name: &str, etag: Option<&str>) -> Result<Conditional<Vec<Pull>>, GitHubError>` uses `GET repos/{o}/{r}/pulls?state=open&per_page=100` and sends `If-None-Match` on page 1 only. A 304 on page 1 returns `NotModified`. Otherwise it follows `Link: <...>; rel="next"` until there is none. The returned `etag` is page 1's `ETag` only when there was exactly one page. With more pages it is `None`, because page 1's ETag cannot see changes on later pages (Review Focus #2).
+  - `async fn list_open_pulls(&self, owner: &str, name: &str, etag: Option<&str>) -> Result<Conditional<Vec<Pull>>, GitHubError>` uses `GET repos/{o}/{r}/pulls?state=open&per_page=100` and sends `If-None-Match` on page 1 only. A 304 on page 1 returns `NotModified`. Otherwise it follows `Link: <...>; rel="next"` until there is none. A `next` URL that was already requested, or a 101st page, is `GitHubError::Decode` (a loop guard; 100 pages is 10,000 open PRs, above the largest real repos). The returned `etag` is page 1's `ETag` only when there was exactly one page. With more pages it is `None`, because page 1's ETag cannot see changes on later pages (Review Focus #2).
   - `async fn get_pull(&self, owner: &str, name: &str, number: u64) -> Result<Pull, GitHubError>`
   - `async fn get_pull_diff(&self, owner: &str, name: &str, number: u64) -> Result<String, GitHubError>` uses the same URL as `get_pull` with `Accept: application/vnd.github.diff`. A 406 maps to `GitHubError::DiffTooLarge`.
 
@@ -535,11 +537,14 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
 #[tokio::test] async fn list_open_pulls_follows_link_pagination() {
     // page 1: 100 pull_json items, ETag "\"p1\"", Link: <{uri}/repos/acme/w/pulls?state=open&per_page=100&page=2>; rel="next"
     // page 2: 50 items, no Link
+    // wiremock's path() ignores the query string, so page 1's mock adds query_param_is_missing("page")
+    // and page 2's adds query_param("page", "2"); otherwise page 1 also answers page 2 and the Link loops
     let Conditional::Modified { value, etag } = gh.list_open_pulls("acme", "w", None).await.unwrap() else { panic!() };
     assert_eq!(value.len(), 150);
     assert_eq!(etag, None);   // multi-page lists are never conditional
 }
 #[tokio::test] async fn single_page_list_keeps_etag() { /* 3 items, ETag "\"p1\"", no Link → Modified{etag: Some("\"p1\"")} */ }
+#[tokio::test] async fn repeated_next_link_is_refused() { /* page 1's Link points back at page 1 → Err(GitHubError::Decode(_)), not a hang */ }
 #[tokio::test] async fn next_link_on_another_origin_is_refused() {
     // page 1 Link points at a second MockServer (different port, so a different origin) whose catch-all mock has .expect(0)
     // → Err(GitHubError::Decode(_)); the second server received nothing
@@ -646,7 +651,11 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
     assert_eq!(read_frame::<_, Request>(&mut r).await.unwrap(), Some(req));
 }
 #[tokio::test] async fn eof_reads_as_none() { /* drop writer → Ok(None) */ }
-#[tokio::test] async fn oversized_frame_is_rejected() { /* write MAX_FRAME_BYTES+10 bytes without newline → Err(FrameError::TooLarge) */ }
+#[tokio::test] async fn oversized_frame_is_rejected() {
+    // a spawned task writes MAX_FRAME_BYTES+10 bytes without a newline while the test awaits read_frame
+    // → Err(FrameError::TooLarge). Do not write first and read after: the duplex buffer is 64 KiB, so that hangs.
+    // Do not join the writer; it fails with a broken pipe once the reader drops.
+}
 #[test] fn request_wire_shape_is_stable() {
     assert_eq!(serde_json::to_value(Request::Refresh { repo_id: None }).unwrap(), json!({"op":"refresh","repo_id":null}));
 }
@@ -693,7 +702,7 @@ Behavior per request:
 - `SetToken`: `NotFound` if the source is missing. Verify with `current_user`, then `tokens.set`, `set_source_login`, drop the cached client, then `PollCommand::All`.
 - `RemoveSource`: `NotFound` if missing. Collect the source's repo ids from `repos()`, delete the row (repos and PRs cascade), `tokens.delete`, drop the cached client, send `PollCommand::Removed(id)` for each removed repo, then emit `SourcesChanged` plus `RepoRemoved` for each.
 - `AddRepo`: `parse_full_name`, look up the source by name (`NotFound` if missing), return `Conflict` if the repo exists, `get_repo` (`NotFound` reads "repository <full_name> not found on <source>, or the token cannot see it"), insert using the canonical casing, `PollCommand::Added`, emit `RepoChanged`.
-- `RemoveRepo` deletes the repo, sends `PollCommand::Removed` and emits `RepoRemoved`.
+- `RemoveRepo` returns `NotFound` if the id is missing. Otherwise it deletes the repo, sends `PollCommand::Removed` and emits `RepoRemoved`.
 - `ListRepos` returns `repo_summaries`. `ListPrs` returns `NotFound` if the repo is missing. `GetPr` reads from the store.
 - `GetDiff` looks up the repo and PR in the store, then calls `get_pull_diff` live. `DiffTooLarge` maps to `ErrorKind::DiffTooLarge` with the message "diff too large for GitHub to return; open <html_url>".
 - `Refresh` sends `Now(id)`, or `All` when no id is given. Ignore `send` errors on the poll channel, because tests run without a poller.
@@ -759,8 +768,8 @@ Behavior per request:
 - Consumes: `Service` (Task 11), framing (Task 10), `Paths` (Task 3)
 - Produces:
   - `fn bind(paths: &Paths) -> Result<UnixListener, ServerError>` runs `check_socket_len`. If the socket file exists, it tries `std::os::unix::net::UnixStream::connect`. Success means `ServerError::AlreadyRunning`. Refused or not-a-socket means the file is removed and `bind` proceeds. After binding it sets permissions to `0600`.
-  - `async fn serve(listener: UnixListener, service: Arc<Service>) -> std::io::Result<()>` accepts until `service.shutdown_signal()` turns `true`, spawns one task per connection, then removes the socket file and returns
-  - Per connection: the first frame must be `Hello`. If the version differs, it replies `Err(VersionMismatch, "client protocol N, service protocol 1")` and closes. Then it loops `read_frame` → `handle` → `write_frame`. On `Subscribe` it calls `service.subscribe()` first and only then replies `Ok(Unit)`, so no event emitted after the client sees `Ok(Unit)` can be missed. It then forwards `broadcast` events as `ServerFrame::Event`. `RecvError::Lagged` sends `Event::Resync` and continues. The task ends when the client disconnects or on shutdown. A malformed frame replies `Err(Invalid, ..)` and closes the connection.
+  - `async fn serve(listener: UnixListener, service: Arc<Service>) -> std::io::Result<()>` accepts until `service.shutdown_signal()` turns `true`, spawning each connection into a `JoinSet`. After shutdown it stops accepting, removes the socket file, then waits up to 2 s for the `JoinSet` to drain before returning. Without that wait the daemon's runtime drops as soon as `serve` returns, and the `Ok(Unit)` reply to `Shutdown` can be lost.
+  - Per connection: the first frame must be `Hello`. If the version differs, it replies `Err(VersionMismatch, "client protocol N, service protocol 1")` and closes. Then it loops `read_frame` → `handle` → `write_frame`. On `Subscribe` it calls `service.subscribe()` first and only then replies `Ok(Unit)`, so no event emitted after the client sees `Ok(Unit)` can be missed. It then forwards `broadcast` events as `ServerFrame::Event`. `RecvError::Lagged` sends `Event::Resync` and continues. The task ends when the client disconnects or on shutdown: while waiting for the next request or event it also selects on the shutdown signal, but a request already being handled (including `Shutdown` itself) still gets its reply written first. A malformed frame replies `Err(Invalid, ..)` and closes the connection.
   - `enum ServerError { AlreadyRunning, SocketPathTooLong(..), Io(std::io::Error) }`
 
 - [ ] **Step 1: Write the failing tests** (raw `UnixStream` plus `read_frame`/`write_frame`, tempdir `Paths`)
@@ -773,7 +782,8 @@ Behavior per request:
     // conn A: Hello, Subscribe → Ok(Unit). service.emit(RepoChanged{repo_id:7}) → A reads Event{RepoChanged{7}}
 }
 #[tokio::test] async fn lagging_subscriber_gets_resync() {
-    // subscribe; emit 300 events without reading; read until Event::Resync appears
+    // default current_thread flavor (not multi_thread): subscribe, then emit 300 events in a plain loop with no
+    // .await, so the connection task cannot drain between sends and the 256-slot channel lags; read until Event::Resync
 }
 #[tokio::test] async fn bind_replaces_stale_socket() {
     // create socket with std UnixListener::bind then drop it (file remains) → bind(&paths) succeeds
@@ -802,14 +812,14 @@ Behavior per request:
 - Produces:
   - `#[derive(Clone, Debug)] struct Client { socket: PathBuf }` and `fn Client::new(paths: &Paths) -> Client`
   - `async fn call(&self, req: Request) -> Result<ResponseBody, ClientError>` opens a connection, sends `Hello` and reads its reply (an `Err` there, such as `VersionMismatch`, returns `ClientError::Api`), then sends `req`, reads its reply and closes. A connection per call keeps `Client` `Clone` and free of state.
-  - Typed helpers, each a thin `call` plus a match on the body (a mismatched body is `ClientError::Protocol`): `ping() -> String`, `add_source(name, kind, host: Option<String>, api_url: Option<String>, token: Token) -> Source`, `set_token(name, token) -> ()`, `sources() -> Vec<Source>`, `remove_source(name) -> ()`, `add_repo(source, full_name) -> Repo`, `remove_repo(repo_id) -> ()`, `repos() -> Vec<RepoSummary>`, `prs(repo_id, filter) -> Vec<PullRequest>`, `pr(repo_id, number) -> PullRequest`, `diff(repo_id, number) -> String`, `refresh(Option<i64>) -> ()`, `shutdown() -> ()`
+  - Typed helpers, each a thin `call` plus a match on the body (a mismatched body is `ClientError::Protocol`): `ping() -> String`, `add_source(name, kind, host: Option<String>, api_url: Option<String>, token: Token) -> Source`, `set_token(name, token) -> ()`, `sources() -> Vec<Source>`, `remove_source(name) -> ()`, `add_repo(source, full_name) -> Repo`, `remove_repo(repo_id) -> ()`, `repos() -> Vec<RepoSummary>`, `prs(repo_id, filter) -> Vec<PullRequest>`, `pr(repo_id, number) -> PullRequest`, `diff(repo_id, number) -> String`, `refresh(Option<i64>) -> ()`, `shutdown() -> ()`. `shutdown` also treats a clean EOF after `Shutdown` was sent as `Ok(())`, since the daemon may exit before its reply is read.
   - `async fn find_repo(&self, source: &str, full_name: &str) -> Result<Repo, ClientError>` does a case-insensitive match over `repos()`. Missing is `ClientError::Api(ApiError{NotFound, "no watched repo <source> <full_name>"})`.
   - `async fn subscribe(&self) -> Result<EventStream, ClientError>` and `struct EventStream` with `async fn next(&mut self) -> Option<Result<Event, ClientError>>` (`None` when the daemon closes)
   - `enum ClientError { NotRunning, StartFailed(String), Io(std::io::Error), Frame(FrameError), Protocol(String), Api(ApiError) }`. Connect errors `NotFound`/`ConnectionRefused` map to `NotRunning`.
   - `fn service_binary() -> PathBuf` returns `REPOMAN_SERVICE_BIN` if set, else `repoman-service` beside `std::env::current_exe()` if that file exists, else `"repoman-service"` (resolved through PATH)
   - `async fn connect_or_start(paths: &Paths) -> Result<Client, ClientError>` is `connect_or_start_with(paths, &service_binary())`
   - `async fn connect_or_start_with(paths: &Paths, bin: &Path) -> Result<Client, ClientError>` pings, and on `NotRunning` runs `paths.ensure_dirs()` (an error there is `StartFailed`) and spawns `bin` with `std::process::Command`. The child gets the env var `REPOMAN_HOME=<paths.home>`, so it computes the same socket path as the caller. Its stdin and stdout are null, its stderr is appended to `paths.log`, and `std::os::unix::process::CommandExt::process_group(0)` lets it outlive the caller. A detached `std::thread` calls `child.wait()` so a long-lived caller (the GUI) does not leave a zombie. It then retries the ping every 100 ms for up to 5 s. Failure is `StartFailed` with the log path in the message. Tests pass the binary path explicitly, so they never mutate the process env.
-  - `testing::TestDaemon { pub paths: Paths, pub github: MockServer, pub service: Arc<Service>, pub tokens: Arc<MemoryTokenStore>, pub poll_commands: std::sync::Mutex<Option<mpsc::UnboundedReceiver<PollCommand>>>, _home: TempDir, _server: JoinHandle<()> }`. It keeps the receiver from `Service::new` so that Task 14 can `take()` it and run the poller. with `async fn start() -> TestDaemon` (in-process `serve` on a tempdir socket, no poller), `fn client(&self) -> Client`, `fn home(&self) -> &Path`, `async fn seed(&self) -> Seed`, and `struct Seed { source: Source, repo: Repo }`. `seed` mocks `/user`, `repos/acme/widgets`, the pulls list (PR 1 ready "Add widgets", PR 2 draft "WIP: gears", PR 3 ready "Fix bolts", one page, `ETag: "e1"`) and the `pulls/1` diff. The diff mock matches `accept: application/vnd.github.diff`, so it never answers a `get_pull` on the same path. Every seed mock is mounted with `.with_priority(10)` and no `.expect`. wiremock 0.6 picks the lowest priority number and, on a tie, the first mounted mock, so a test's own mock at the default priority 5 overrides the seed for the same request, and its `.expect(n)` counts only the requests it served. It adds source `gh` with `api_url = github.uri()`, then adds the repo `acme/widgets` and runs one poll so the PRs are in the store. The poll calls `poller::poll_repo` from Task 14, so give `seed` a `todo!()` body in this task and fill it in during Task 14.
+  - `testing::TestDaemon { pub paths: Paths, pub github: MockServer, pub service: Arc<Service>, pub tokens: Arc<MemoryTokenStore>, pub poll_commands: std::sync::Mutex<Option<mpsc::UnboundedReceiver<PollCommand>>>, _home: TempDir, _server: JoinHandle<()> }`. It keeps the receiver from `Service::new` so that Task 14 can `take()` it and run the poller. It has `async fn start() -> TestDaemon` (in-process `serve` on a tempdir socket, no poller), `fn client(&self) -> Client`, `fn home(&self) -> &Path`, `async fn seed(&self) -> Seed`, and `struct Seed { source: Source, repo: Repo }`. `seed` mocks `/user`, `repos/acme/widgets`, the pulls list (PR 1 ready "Add widgets", PR 2 draft "WIP: gears", PR 3 ready "Fix bolts", one page, `ETag: "e1"`) and the `pulls/1` diff. The diff mock matches `accept: application/vnd.github.diff`, so it never answers a `get_pull` on the same path. Every seed mock is mounted with `.with_priority(10)` and no `.expect`. wiremock 0.6 picks the lowest priority number and, on a tie, the first mounted mock, so a test's own mock at the default priority 5 overrides the seed for the same request, and its `.expect(n)` counts only the requests it served. It adds source `gh` with `api_url = github.uri()`, then adds the repo `acme/widgets` and runs one poll so the PRs are in the store. The poll calls `poller::poll_repo` from Task 14, so give `seed` a `todo!()` body in this task and fill it in during Task 14.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -859,14 +869,14 @@ Behavior per request:
   - `const BASE_INTERVAL: Duration = Duration::from_secs(120); const MAX_INTERVAL: Duration = Duration::from_secs(900); const RATE_LIMIT_FLOOR: u32 = 100;`
   - `struct Backoff { current: Duration }` with `fn new() -> Self` (BASE), `fn on_change(&mut self) -> Duration` (reset to BASE), `fn on_quiet(&mut self) -> Duration` (double, capped at MAX) and `fn on_error(&mut self) -> Duration` (same as `on_quiet`). This is a pure function and fully unit-tested.
   - `enum PollOutcome { Changed, Unchanged, Gone }` and `enum PollError { RateLimited { until: DateTime<Utc> }, Failed(String) }`
-  - `fn next_due(result: &Result<PollOutcome, PollError>, backoff: &mut Backoff, now: Instant, utc_now: DateTime<Utc>) -> Option<Instant>`, pure: `Changed` gives `now + on_change()`, `Unchanged` gives `now + on_quiet()`, `Failed` gives `now + on_error()`, `RateLimited { until }` gives `now + max(until - utc_now, 0) + 5 s`, and `Gone` gives `None` (drop the entry). `run` uses only this to schedule, so the no-hot-retry rule is tested here.
+  - `fn next_due(result: &Result<PollOutcome, PollError>, backoff: &mut Backoff, now: Instant, utc_now: DateTime<Utc>) -> Option<Instant>`, where `Instant` is `tokio::time::Instant` throughout this module (so `run` can `sleep_until` it), pure: `Changed` gives `now + on_change()`, `Unchanged` gives `now + on_quiet()`, `Failed` gives `now + on_error()`, `RateLimited { until }` gives `now + max(until - utc_now, 0) + 5 s`, and `Gone` gives `None` (drop the entry). `run` uses only this to schedule, so the no-hot-retry rule is tested here.
   - `async fn poll_repo(service: &Service, repo_id: i64) -> Result<PollOutcome, PollError>`:
     1. Read the repo. If it no longer exists (removed while queued), return `Ok(Gone)` quietly, with no event and no request. Get `github_for(source_id)`. If its `rate_limit()` shows `remaining < RATE_LIMIT_FLOOR` and `reset_at` is in the future, return `RateLimited { until: reset_at }` without making a request.
     2. Run `list_open_pulls` with the stored etag. `NotModified` records the poll (`record_poll(stored etag, now, None)`). It emits `RepoChanged` only if the repo had a `last_error` before, because clearing it changes what clients show. Then it returns `Unchanged`.
-    3. Otherwise run `apply_open_pulls`. For each vanished number, `get_pull`: `merged_at` set means `Merged`, otherwise `Closed` (a 404 also means `Closed` at now). Then `record_poll(etag, now, None)`, where `etag` is what `list_open_pulls` returned, so a multi-page list clears the stored etag.
+    3. Otherwise run `apply_open_pulls`. For each vanished number, `get_pull`: `merged_at` set means `Merged`, otherwise `Closed` (a 404 also means `Closed` at now). If `get_pull` says the PR is still `open` (the list lagged), leave its row alone and record the poll with etag `None`, so the next poll re-lists instead of getting a 304 that hides it. Any other `get_pull` error fails the poll through step 5, which keeps the old etag, so the next poll gets a fresh list and retries the lookup. Otherwise `record_poll(etag, now, None)`, where `etag` is what `list_open_pulls` returned, so a multi-page list clears the stored etag.
     4. Emit `PrChanged` for every change, then `RepoChanged`. Return `Changed` if there were any changes, else `Unchanged`.
     5. On error, map with `api_error(e, &source.name)`. `GitHubError::RateLimited { reset_at }` runs `record_poll(None, now, Some(msg))`, emits `RepoChanged` (no `PollFailed`, since nothing is broken) and returns `PollError::RateLimited { until: reset_at }`. Any other error runs `record_poll(None, now, Some(msg))`, emits `PollFailed` and `RepoChanged`, and returns `Failed(msg)`, where `msg` is the `ApiError` message (for `Unauthorized`, "token rejected for source <name>; run repoman-cli source set-token <name>").
-  - `async fn run(service: Arc<Service>, mut commands: mpsc::UnboundedReceiver<PollCommand>)` keeps a `HashMap<i64, (Instant /*due*/, Backoff)>` seeded from `store().repos()`, all due now. It loops on `select!` over the earliest due time, `commands.recv()` and `service.shutdown_signal().changed()`. It polls due repos one at a time and reschedules each with `next_due`. `Now(id)`/`Added(id)` make a repo due now and reset its backoff, `All` re-reads `store().repos()` and makes every repo due now with a fresh backoff, `Removed` drops the entry, and shutdown returns. A `RateLimited` result also moves every other repo of that source to the same due time.
+  - `async fn run(service: Arc<Service>, mut commands: mpsc::UnboundedReceiver<PollCommand>)` keeps a `HashMap<i64, (Instant /*due*/, Backoff)>` seeded from `store().repos()`, all due now. It loops on `select!` over `sleep_until` the earliest due time, `commands.recv()` and `service.shutdown_signal().changed()`. With an empty map the sleep branch is disabled (`if` guard), so `run` waits only on commands and shutdown, with no spin and no unwrap of a missing minimum. A closed command channel also returns. It polls due repos one at a time and reschedules each with `next_due`. `Now(id)`/`Added(id)` make a repo due now and reset its backoff, `All` re-reads `store().repos()` and makes every repo due now with a fresh backoff, `Removed` drops the entry, and shutdown returns. A `RateLimited` result also moves every other repo of that source to the same due time.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -886,7 +896,7 @@ Behavior per request:
     // drain ev: three PrChanged{Opened} and at least one RepoChanged{seed.repo.id}
 }
 #[test] fn failed_poll_is_not_retried_hot() {
-    // let mut b = Backoff::new(); let now = Instant::now();
+    // let mut b = Backoff::new(); let now = tokio::time::Instant::now();
     // next_due(&Err(Failed("x")), &mut b, now, Utc::now()) >= Some(now + BASE_INTERVAL * 2)
     // next_due(&Ok(Gone), ..) == None; RateLimited{until: utc_now + 1h} → ≈ now + 1h + 5s
 }
@@ -895,6 +905,7 @@ Behavior per request:
 }
 #[tokio::test] async fn page_two_change_is_detected() {
     // after seed, mount a two-page list (page 1: 100 PRs incl. 1-3 with ETag "\"p1\"" and Link to page 2; page 2: PR 200 head "a")
+    // page 1 matches query_param_is_missing("page"), both page-2 mocks match query_param("page", "2") (see Task 8)
     // the first page-2 mock has .up_to_n_times(1); a second page-2 mock mounted after it returns PR 200 head "b"
     // poll → repo_etag == None. Poll again (page 1 identical) → Changed, event PrChanged{200, HeadMoved{a→b}}
 }
@@ -904,6 +915,9 @@ Behavior per request:
 }
 #[tokio::test] async fn vanished_pr_is_resolved_as_merged() {
     // after seed, pulls list returns only 1 and 2; pulls/3 returns merged_at set → pr(repo,3).state==Merged, event PrChanged{Merged}
+}
+#[tokio::test] async fn vanished_pr_still_open_forces_relist() {
+    // after seed, list (ETag "\"e2\"") returns only 1 and 2; pulls/3 returns state open → pr(repo,3).state==Open; repo_etag == None
 }
 #[tokio::test] async fn unauthorized_poll_records_error_and_backs_off() {
     // after seed, pulls → 401. poll_repo → Err(Failed(msg)); msg contains "set-token gh";
@@ -945,7 +959,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - Consumes: everything in core
 - Produces:
   - `enum ServiceError { AlreadyRunning, Paths(PathsError), Store(StoreError), Server(ServerError), Io(std::io::Error) }`. `ServerError::AlreadyRunning` maps to `ServiceError::AlreadyRunning`.
-  - `async fn daemon::run_service(paths: Paths, tokens: Arc<dyn TokenStore>, stop: impl Future<Output = ()> + Send + 'static) -> Result<(), ServiceError>`: `ensure_dirs`, then open `paths.lock` and take `File::try_lock()` (std, stable since 1.89). If the lock is held it returns `ServiceError::AlreadyRunning`. Then `Store::open(&paths.db)`, `Service::new`, `server::bind`, spawn `poller::run`, and spawn a task that awaits `stop` and then calls `service.handle(Request::Shutdown)`. Run `server::serve` until shutdown, then drop the lock. `main` owns no `Service`, so this `stop` future is how a signal reaches it.
+  - `async fn daemon::run_service(paths: Paths, tokens: Arc<dyn TokenStore>, stop: impl Future<Output = ()> + Send + 'static) -> Result<(), ServiceError>`: `ensure_dirs`, then open `paths.lock` with `OpenOptions::new().create(true).write(true).truncate(false)` (an explicit `truncate` keeps `clippy::suspicious_open_options` quiet under `-D warnings`) and take `File::try_lock()` (std, stable since 1.89). If the lock is held it returns `ServiceError::AlreadyRunning`. Then `Store::open(&paths.db)`, `Service::new`, `server::bind`, spawn `poller::run`, and spawn a task that awaits `stop` and then calls `service.handle(Request::Shutdown)`. Run `server::serve` until shutdown, then drop the lock. `main` owns no `Service`, so this `stop` future is how a signal reaches it.
   - `async fn daemon::shutdown_signal()` completes on `tokio::signal::ctrl_c()` or `tokio::signal::unix::signal(SignalKind::terminate())`, whichever comes first.
   - `main`: `Paths::from_env()`, then a tracing subscriber to stderr (`RUST_LOG`, default `info`), then a multi-thread tokio runtime, then `run_service(paths, Arc::new(KeyringTokenStore::new()), daemon::shutdown_signal())`. `AlreadyRunning` prints "repoman-service is already running" and exits 0. Other errors exit 1.
 
@@ -979,7 +993,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman-service`
 - [ ] **Step 3: Implement `daemon.rs`, `main.rs`, the AGENTS.md line and the justfile recipes**
 - [ ] **Step 4: Run and confirm pass:** `cargo test --workspace`
-- [ ] **Step 5: Manual smoke test:** run `just service` in one terminal, then in another `printf '{"op":"hello","version":1}\n{"op":"ping"}\n' | nc -U "$HOME/Library/Application Support/repoman/repoman.sock"`. Expected: two response lines, the second with `"pong"`. On Linux the socket is `~/.local/share/repoman/repoman.sock`. Stop the daemon with Ctrl-C. Expected: it exits 0 and the socket file is gone.
+- [ ] **Step 5: Manual smoke test:** run `just service` in one terminal, then in another `printf '{"op":"hello","version":1}\n{"op":"ping"}\n' | nc -U "$HOME/Library/Application Support/repoman/repoman.sock"`. Expected: two response lines, the second with `"pong"`. On Linux the socket is `~/.local/share/repoman/repoman.sock`, and OpenBSD `nc` needs `-N` to close after stdin ends. If `nc` stays open after printing both lines, press Ctrl-C. Stop the daemon with Ctrl-C. Expected: it exits 0 and the socket file is gone.
 - [ ] **Step 6: Lint, check for registry lines, commit:** `git commit -m "Add repoman-service daemon binary"`
 
 ---
@@ -1023,6 +1037,10 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     // `repo add nope a/b` → code 1, stderr contains "error:" and "nope"
 }
 #[tokio::test(flavor = "multi_thread")] async fn bad_kind_is_usage_error() { /* --kind gitlab → code 2 */ }
+#[test] fn unreachable_daemon_exits_3() {
+    // no TestDaemon: `source list` with REPOMAN_HOME=<empty tempdir> and REPOMAN_SERVICE_BIN=/nonexistent set on the
+    // child command only → code 3
+}
 ```
 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman-cli`
@@ -1039,13 +1057,13 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - Modify: `crates/repoman-cli/tests/cli.rs`
 
 **Interfaces:**
-- Consumes: `Client::{find_repo, prs, pr, diff, refresh, ping, shutdown}`
+- Consumes: `Client::{find_repo, prs, pr, diff, refresh, ping, shutdown}`, `model::total_open` (Task 2)
 - Produces:
   - `pr list <SOURCE> <OWNER/NAME> [--filter ready|draft|both]` prints `#NUM TITLE AUTHOR DRAFT HEAD UPDATED`, where `HEAD` is the first 7 characters of the SHA
   - `pr show <SOURCE> <OWNER/NAME> <NUMBER>` prints the title line `#N title`, then `author`, `state`, `draft`, `head_ref -> base_ref @ sha7`, `html_url`, a blank line and the body
   - `pr diff <SOURCE> <OWNER/NAME> <NUMBER>` prints the raw unified diff, unchanged, to stdout
   - `refresh [<SOURCE> <OWNER/NAME>]`
-  - `status` prints `repoman-service <version> at <socket path>`, then `<n> sources, <m> repos, <k> open PRs (ready)`
+  - `status` prints `repoman-service <version> at <socket path>`, then `<n> sources, <m> repos, <k> open PRs (ready)`, where `k` is `model::total_open(&repos, DraftFilter::Ready)`
   - `service stop` sends `Shutdown`. It does not auto-start the daemon: if the daemon isn't running it prints `repoman-service is not running` and exits 0.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1067,7 +1085,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman-cli`
 - [ ] **Step 3: Implement the subcommands**
 - [ ] **Step 4: Run and confirm pass:** `cargo test --workspace`
-- [ ] **Step 5: Manual end-to-end check with a real token.** Run `just service`. Then run `gh auth token --hostname github.com --user kerryhatcher | just cli source add personal --kind github`, `just cli repo add personal kerryhatcher/repoman`, `just cli repo list` and `just cli pr list personal kerryhatcher/repoman --filter both`. Expected: the source is listed with its login, the repo shows up with a `LAST_POLLED` time within a few seconds, and the PR list matches GitHub. Then run `just cli service stop`.
+- [ ] **Step 5: Manual end-to-end check with a real token.** Run `just service`. Then run `gh auth token --hostname github.com --user kerryhatcher | just cli source add personal --kind github`, `just cli repo add personal kerryhatcher/repoman`, `just cli repo list` and `just cli pr list personal kerryhatcher/repoman --filter both`. Expected: the source is listed with its login, the repo shows up with a `LAST_POLLED` time within a few seconds, and the PR list matches GitHub. Then run `just cli service stop`. On macOS the keychain ties item access to the calling binary, and an unsigned `repoman-service` changes with every rebuild, so expect the allow prompt again after rebuilding. That is not a bug.
 - [ ] **Step 6: Lint, commit:** `git commit -m "cli: list, show and diff PRs; refresh, status and stop"`
 
 **Checkpoint:** the daemon plus CLI MVP is complete. Tasks 18-21 add the GUI.
@@ -1077,7 +1095,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 ### Task 18: GUI shell, connection, live events and the repo grid with filter
 
 **Files:**
-- Modify: `crates/repoman/Cargo.toml` (`iced = { version = "0.14", features = ["tokio"] }`, add `tokio`; dev-deps `tokio`, `repoman-core` with `test-support`)
+- Modify: `crates/repoman/Cargo.toml` (`iced = { version = "0.14", features = ["tokio"] }`, add `tokio` and `chrono` (`Utc::now()` for `relative_time`, and `PullRequest` fixtures in Task 19 tests). No dev-deps: the GUI tests touch `App` state only, never `TestDaemon`.) Sending on the `iced::stream::channel` sender needs `use iced::futures::SinkExt;`, since it is a `futures` `mpsc::Sender`.
 - Modify: `crates/repoman/src/main.rs` (wiring only: `iced::application(App::new, App::update, App::view).subscription(App::subscription).title("repoman").run()`)
 - Create: `crates/repoman/src/app.rs` (`App`, `Message`, `Screen`, `update`, `view` dispatch, `subscription`)
 - Create: `crates/repoman/src/screens/mod.rs`, `crates/repoman/src/screens/repos.rs`
@@ -1087,12 +1105,12 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - Produces (later GUI tasks extend these):
   - `enum Screen { Repos, Prs { repo_id: i64 } }`. Task 20 adds `Pr`. Each task adds variants only when something constructs them, because `-D warnings` rejects never-constructed variants in a binary crate.
   - `enum Connection { Connecting, Connected, Disconnected(String) }`
-  - `struct App { client: Option<Client>, connection: Connection, screen: Screen, filter: DraftFilter, repos: Vec<RepoSummary>, repos_loading: bool, error: Option<String> }`. Later tasks add fields.
+  - `struct App { client: Option<Client>, connection: Connection, stream_up: bool, screen: Screen, filter: DraftFilter, repos: Vec<RepoSummary>, repos_loading: bool, error: Option<String> }`. Later tasks add fields.
   - `enum Message { Connected(Result<Client, String>), Event(Event), StreamLost(String), ReposLoaded(Result<Vec<RepoSummary>, String>), FilterChanged(DraftFilter), OpenRepo(i64), Refresh, DismissError }`. Task 19 adds `Back` with the back button.
   - `fn App::new() -> (App, Task<Message>)` starts in `Connecting` with `Task::perform(connect_or_start(..), Message::Connected)`. The filter defaults to `DraftFilter::Ready`.
   - `fn App::update(&mut self, m: Message) -> Task<Message>`:
     - `Connected(Ok)` sets `Connected` and loads repos (`repos_loading = true`). `Connected(Err(e))` sets `Disconnected(e)`.
-    - `StreamLost(e)` sets `Disconnected(e)`. The next `Event::Resync` from the reconnecting stream sets `Connected` and reloads the current screen. If `client` is `None` (the first connect failed and the daemon was started by hand later), `Resync` first sets `client = Some(Client::new(&Paths::from_env()?))`, and on a `Paths` error it stays `Disconnected` with that message.
+    - `Event(Resync)` sets `stream_up = true`. `StreamLost(e)` sets `Disconnected(e)` only if `stream_up` was true (a live stream was lost), then clears `stream_up`. Otherwise it is ignored: at boot the subscription can fail while `connect_or_start` is still spawning the daemon, and that `StreamLost` may arrive after `Connected(Ok)`, which would show "disconnected" for 2 s. A failed first connect already shows `Disconnected` through `Connected(Err)`. The next `Event::Resync` from the reconnecting stream sets `Connected` and reloads the current screen. If `client` is `None` (the first connect failed and the daemon was started by hand later), `Resync` first sets `client = Some(Client::new(&Paths::from_env()?))`, and on a `Paths` error it stays `Disconnected` with that message.
     - `Event(SourcesChanged | RepoChanged | RepoRemoved | Resync)` reloads repos. `RepoRemoved` for the open repo also returns the screen to `Repos`.
     - `FilterChanged` sets the filter. The repo grid recounts with `open_count`, so no reload is needed.
     - `OpenRepo(id)` sets `Screen::Prs { repo_id: id }`. Until Task 19 that screen renders a placeholder line. `Refresh` calls `client.refresh(None)`.
@@ -1125,6 +1143,9 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     let _ = app.update(Message::Event(Event::Resync));
     assert!(matches!(app.connection, Connection::Connected) && app.repos_loading);
 }
+#[test] fn stream_loss_before_first_resync_is_ignored() {
+    // connected_app() with stream_up false; StreamLost("not yet") → still Connection::Connected
+}
 #[test] fn load_error_is_shown() {
     let mut app = connected_app();
     let _ = app.update(Message::ReposLoaded(Err("boom".into())));
@@ -1135,7 +1156,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 }
 ```
 
-`connected_app()` builds an `App` with `client: Some(Client::new(&Paths::in_dir(Path::new("/nonexistent"))))` and `Connected`. Tasks are never run in these tests.
+`connected_app()` builds an `App` with `client: Some(Client::new(&Paths::in_dir(Path::new("/nonexistent"))))`, `Connected` and `stream_up: true`. Tasks are never run in these tests.
 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman`
 - [ ] **Step 3: Implement `app.rs` and `screens/repos.rs`**
@@ -1267,7 +1288,7 @@ Each of these is its own plan, in the design's order. Here is what this slice le
    - append-only numbered migrations (`0002_*.sql`)
    - `Paths.home` as the root for the bare-clone and worktree cache
    - `Event` and `Request` enums that extend by adding variants, with `PROTOCOL_VERSION` bumped on breaking changes
-   - the PR screen's "Review: not started" placeholder
+   - the PR screen's "Review: not started" placeholder. The spec's per-PR review status column in the PR grid lands with this plan, not as an empty column now.
    - a `testing::TestDaemon` harness to drive pipeline tests
 2. **herdr-core (`hc`) adapter.** Add `trait SessionRunner` in core, behind which `hc run/get/wait/read/send/kill/rm` sit, with a fake for tests and a CLI-shelling impl first. `Service` already takes its dependencies as constructor args (`Arc<dyn TokenStore>`), so the runner is passed in the same way. Nothing in this slice calls `hc`.
 3. **`hc`-template roles.** Read `~/.config/herdr-core/templates/*.md` and keep repoman-only settings (per-role enabled, pipeline list) in a new SQLite `settings`/`roles` table. The schema has room, because the follow-on plan adds the tables.
