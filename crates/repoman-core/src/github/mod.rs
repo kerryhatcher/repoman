@@ -1,6 +1,7 @@
 //! Minimal GitHub REST client.
 
 mod error;
+mod pulls;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use serde::Deserialize;
 use url::Url;
 
 pub use error::GitHubError;
+pub use pulls::{Conditional, Pull};
 
 use crate::secrets::Token;
 
@@ -113,18 +115,34 @@ impl GitHub {
             .api_url
             .join(path)
             .map_err(|e| GitHubError::Transport(format!("bad path {path}: {e}")))?;
-        let resp = self
+        self.send_url(method, url, accept, None).await
+    }
+
+    /// Send a request to an absolute `url`. With `if_none_match`, a 304 is
+    /// returned as a response instead of an error.
+    async fn send_url(
+        &self,
+        method: Method,
+        url: Url,
+        accept: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<reqwest::Response, GitHubError> {
+        let mut req = self
             .http
             .request(method, url)
             .bearer_auth(self.token.expose())
             .header("Accept", accept.unwrap_or("application/vnd.github+json"))
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(etag) = if_none_match {
+            req = req.header("If-None-Match", etag);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| GitHubError::Transport(e.without_url().to_string()))?;
         self.record_rate_limit(resp.headers());
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || (status == StatusCode::NOT_MODIFIED && if_none_match.is_some()) {
             return Ok(resp);
         }
         let headers = resp.headers().clone();
