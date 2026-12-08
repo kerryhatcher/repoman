@@ -11,7 +11,8 @@ use repoman_core::client::{Client, ClientError, connect_or_start};
 use repoman_core::paths::Paths;
 use repoman_core::secrets::Token;
 
-use args::{Cli, Command, RepoCommand, SourceCommand};
+use args::{Cli, Command, PrCommand, RepoCommand, ServiceCommand, SourceCommand};
+use repoman_core::model::{DraftFilter, total_open};
 
 /// Why a command failed, which decides the exit code.
 enum Failure {
@@ -62,7 +63,12 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(run(cli)) {
         Ok(out) => {
-            println!("{out}");
+            // A raw diff already ends in a newline; add one only where missing.
+            if out.ends_with('\n') {
+                print!("{out}");
+            } else {
+                println!("{out}");
+            }
             ExitCode::SUCCESS
         }
         Err(f) => {
@@ -100,11 +106,102 @@ async fn run(cli: Cli) -> Result<String, Failure> {
         Command::Source(SourceCommand::SetToken { name }) => Some(read_token(name)?),
         _ => None,
     };
+    // Stopping must not start a service just to stop it.
+    if let Command::Service(ServiceCommand::Stop) = cli.command {
+        return service_stop(&paths, json).await;
+    }
     let client = connect_or_start(&paths).await?;
     match cli.command {
         Command::Source(cmd) => source(&client, cmd, token, json).await,
         Command::Repo(cmd) => repo(&client, cmd, json).await,
+        Command::Pr(cmd) => pr(&client, cmd, json).await,
+        Command::Refresh { source, full_name } => {
+            let repo_id = match (source, full_name) {
+                (Some(s), Some(n)) => Some(client.find_repo(&s, &n).await?.id),
+                _ => None,
+            };
+            client.refresh(repo_id).await?;
+            Ok(done(json, "refresh requested".into()))
+        }
+        Command::Status => status(&client, &paths, json).await,
+        Command::Service(ServiceCommand::Stop) => unreachable!("handled above"),
     }
+}
+
+async fn pr(client: &Client, cmd: PrCommand, json: bool) -> Result<String, Failure> {
+    match cmd {
+        PrCommand::List {
+            source,
+            full_name,
+            filter,
+        } => {
+            let r = client.find_repo(&source, &full_name).await?;
+            let prs = client.prs(r.id, filter).await?;
+            Ok(if json {
+                output::json(&prs)
+            } else {
+                output::prs_table(&prs)
+            })
+        }
+        PrCommand::Show {
+            source,
+            full_name,
+            number,
+        } => {
+            let r = client.find_repo(&source, &full_name).await?;
+            let p = client.pr(r.id, number).await?;
+            Ok(if json {
+                output::json(&p)
+            } else {
+                output::pr_detail(&p)
+            })
+        }
+        PrCommand::Diff {
+            source,
+            full_name,
+            number,
+        } => {
+            let r = client.find_repo(&source, &full_name).await?;
+            Ok(client.diff(r.id, number).await?)
+        }
+    }
+}
+
+async fn status(client: &Client, paths: &Paths, json: bool) -> Result<String, Failure> {
+    let version = client.ping().await?;
+    let sources = client.sources().await?;
+    let repos = client.repos().await?;
+    let open = total_open(&repos, DraftFilter::Ready);
+    let socket = paths.socket.display().to_string();
+    Ok(if json {
+        output::json(&serde_json::json!({
+            "version": version,
+            "socket": socket,
+            "sources": sources.len(),
+            "repos": repos.len(),
+            "open_prs_ready": open,
+        }))
+    } else {
+        format!(
+            "repoman-service {version} at {socket}\n{} sources, {} repos, {open} open PRs (ready)",
+            sources.len(),
+            repos.len()
+        )
+    })
+}
+
+async fn service_stop(paths: &Paths, json: bool) -> Result<String, Failure> {
+    let client = Client::new(paths);
+    match client.ping().await {
+        Err(ClientError::NotRunning) => {
+            return Ok(done(json, "repoman-service is not running".into()));
+        }
+        other => {
+            other?;
+        }
+    }
+    client.shutdown().await?;
+    Ok(done(json, "repoman-service stopped".into()))
 }
 
 async fn source(

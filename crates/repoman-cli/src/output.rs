@@ -1,6 +1,6 @@
 //! Table and JSON rendering.
 
-use repoman_core::model::{DraftFilter, Repo, RepoSummary, Source};
+use repoman_core::model::{DraftFilter, PrState, PullRequest, Repo, RepoSummary, Source};
 
 /// Renders `rows` under `header` as left-aligned columns padded to the widest cell.
 pub fn table(header: &[&str], rows: &[Vec<String>]) -> String {
@@ -59,6 +59,53 @@ pub fn repos_table(repos: &[RepoSummary], filter: DraftFilter) -> String {
         })
         .collect();
     table(&["SOURCE", "REPO", "OPEN", "LAST_POLLED", "ERROR"], &rows)
+}
+
+pub fn prs_table(prs: &[PullRequest]) -> String {
+    let rows: Vec<Vec<String>> = prs
+        .iter()
+        .map(|p| {
+            vec![
+                format!("#{}", p.number),
+                p.title.clone(),
+                p.author.clone(),
+                if p.draft { "yes" } else { "no" }.to_string(),
+                sha7(&p.head_sha).to_string(),
+                p.updated_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            ]
+        })
+        .collect();
+    table(
+        &["#NUM", "TITLE", "AUTHOR", "DRAFT", "HEAD", "UPDATED"],
+        &rows,
+    )
+}
+
+/// The title line, details, a blank line and the body of one pull request.
+pub fn pr_detail(p: &PullRequest) -> String {
+    let state = match p.state {
+        PrState::Open => "open",
+        PrState::Closed => "closed",
+        PrState::Merged => "merged",
+    };
+    format!(
+        "#{} {}\nauthor: {}\nstate: {}\ndraft: {}\n{} -> {} @ {}\n{}\n\n{}",
+        p.number,
+        p.title,
+        p.author,
+        state,
+        p.draft,
+        p.head_ref,
+        p.base_ref,
+        sha7(&p.head_sha),
+        p.html_url,
+        p.body.as_deref().unwrap_or("")
+    )
+}
+
+/// The first 7 characters of a commit SHA.
+fn sha7(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 fn last_polled(repo: &Repo) -> String {

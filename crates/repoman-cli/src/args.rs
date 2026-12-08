@@ -22,6 +22,51 @@ pub enum Command {
     /// Manage watched repositories.
     #[command(subcommand)]
     Repo(RepoCommand),
+    /// List and inspect pull requests.
+    #[command(subcommand)]
+    Pr(PrCommand),
+    /// Poll now: every watched repo, or just one.
+    Refresh {
+        /// Both or neither of source and repo must be given.
+        #[arg(requires = "full_name")]
+        source: Option<String>,
+        #[arg(requires = "source")]
+        full_name: Option<String>,
+    },
+    /// Show the service version, socket and counts.
+    Status,
+    /// Control the repoman service.
+    #[command(subcommand)]
+    Service(ServiceCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrCommand {
+    /// List open pull requests of a watched repository.
+    List {
+        source: String,
+        full_name: String,
+        #[arg(long, default_value_t = DraftFilter::Ready)]
+        filter: DraftFilter,
+    },
+    /// Show one pull request.
+    Show {
+        source: String,
+        full_name: String,
+        number: u64,
+    },
+    /// Print the unified diff of one pull request.
+    Diff {
+        source: String,
+        full_name: String,
+        number: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Stop the service. Does nothing if it is not running.
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]

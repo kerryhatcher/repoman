@@ -3,8 +3,8 @@
 use assert_cmd::Command;
 use repoman_core::model::Source;
 use repoman_core::secrets::TokenStore;
-use repoman_core::testing::{TestDaemon, user_json};
-use wiremock::matchers::{method, path};
+use repoman_core::testing::{SEED_DIFF, TestDaemon, user_json};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 /// Output of one CLI run.
@@ -163,4 +163,130 @@ fn unreachable_daemon_exits_3() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_list_hides_drafts_by_default() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["pr", "list", "gh", "acme/widgets"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(r.stdout.contains("Add widgets"), "{}", r.stdout);
+    assert!(r.stdout.contains("Fix bolts"), "{}", r.stdout);
+    assert!(!r.stdout.contains("WIP: gears"), "{}", r.stdout);
+    let header: Vec<&str> = r
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        header,
+        ["#NUM", "TITLE", "AUTHOR", "DRAFT", "HEAD", "UPDATED"]
+    );
+    let r = cli(
+        d.home(),
+        &["pr", "list", "gh", "acme/widgets", "--filter", "both"],
+        None,
+    )
+    .await;
+    assert!(r.stdout.contains("WIP: gears"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_list_accepts_any_repo_casing() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["pr", "list", "gh", "ACME/Widgets"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(r.stdout.contains("Add widgets"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_show_prints_details() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["pr", "show", "gh", "acme/widgets", "1"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let first = r.stdout.lines().next().unwrap();
+    assert_eq!(first, "#1 Add widgets");
+    assert!(
+        r.stdout.contains("https://github.com/acme/widgets/pull/1"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("author:"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_diff_prints_raw_diff() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["pr", "diff", "gh", "acme/widgets", "1"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(r.stdout, SEED_DIFF);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_diff_too_large_exits_1_naming_url() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/1"))
+        .and(header("accept", "application/vnd.github.diff"))
+        .respond_with(ResponseTemplate::new(406))
+        .mount(&d.github)
+        .await;
+    let r = cli(d.home(), &["pr", "diff", "gh", "acme/widgets", "1"], None).await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("too large"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("https://github.com/acme/widgets/pull/1"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_succeeds() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["refresh"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let r = cli(d.home(), &["refresh", "gh", "acme/widgets"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_counts() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["status"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let mut lines = r.stdout.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("repoman-service "), "{first}");
+    assert!(
+        first.contains(&d.paths.socket.display().to_string()),
+        "{first}"
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "1 sources, 1 repos, 2 open PRs (ready)"
+    );
+}
+
+#[test]
+fn service_stop_when_not_running_is_ok() {
+    let home = tempfile::Builder::new().prefix("rm").tempdir().unwrap();
+    let out = Command::cargo_bin("repoman-cli")
+        .unwrap()
+        .env("REPOMAN_HOME", home.path())
+        .env("REPOMAN_SERVICE_BIN", "/nonexistent")
+        .args(["service", "stop"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
 }
