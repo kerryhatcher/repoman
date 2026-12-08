@@ -230,7 +230,7 @@ Do not unit-test `from_env` with `set_var`, because it is `unsafe` in edition 20
 - Produces:
   - `struct Store` (owns a `rusqlite::Connection`; `Send`, not `Sync`)
   - `fn Store::open(path: &Path) -> Result<Store, StoreError>` sets `journal_mode=WAL`, `foreign_keys=ON` and `busy_timeout=5000`, then migrates
-  - `fn Store::open_in_memory() -> Result<Store, StoreError>`
+  - `fn Store::open_in_memory() -> Result<Store, StoreError>` applies the same connection setup as `open` (one shared helper), above all `foreign_keys=ON`, which SQLite leaves off per connection. The cascade tests run in memory and depend on it.
   - `fn schema_version(&self) -> Result<u32, StoreError>` reads `PRAGMA user_version`
   - `struct NewSource { name: String, kind: SourceKind, api_url: Url }`
   - `fn insert_source(&self, s: &NewSource, login: &str) -> Result<Source, StoreError>`, `fn sources(&self) -> Result<Vec<Source>, StoreError>` (by name), `fn source(&self, id: i64) -> Result<Option<Source>, StoreError>`, `fn source_by_name(&self, name: &str) -> Result<Option<Source>, StoreError>`, `fn set_source_login(&self, id: i64, login: &str) -> Result<(), StoreError>` (`NotFound` if no row changed), `fn delete_source(&self, id: i64) -> Result<(), StoreError>`
@@ -689,7 +689,7 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
   - `struct Service`, holding `std::sync::Mutex<Store>`, `Arc<dyn TokenStore>`, `broadcast::Sender<Event>` (capacity 256), `Mutex<HashMap<i64, GitHub>>` (one cached client per source, so rate-limit state stays per source), `mpsc::UnboundedSender<PollCommand>`, `watch::Sender<bool>` for shutdown, and a `tokio::sync::Mutex<()>` that `AddSource`, `SetToken` and `RemoveSource` hold for their whole run, so two concurrent adds of one name cannot overwrite or delete each other's keychain entry
   - `fn Service::new(store: Store, tokens: Arc<dyn TokenStore>) -> (Arc<Service>, mpsc::UnboundedReceiver<PollCommand>)`
   - `async fn handle(&self, req: Request) -> Result<ResponseBody, ApiError>` handles everything except `Hello` and `Subscribe`, which belong to the server (Task 12) and answer `Invalid` here
-  - `fn subscribe(&self) -> broadcast::Receiver<Event>`, `fn emit(&self, e: Event)`, `fn shutdown_signal(&self) -> watch::Receiver<bool>`
+  - `fn subscribe(&self) -> broadcast::Receiver<Event>`, `fn emit(&self, e: Event)`, `fn shutdown_signal(&self) -> watch::Receiver<bool>`. A fresh receiver treats the current value as already seen, so `changed()` on one made after the flip never fires. Every loop that watches for shutdown (Tasks 12 and 14) takes one receiver before the loop and selects on `rx.wait_for(|s| *s)`, which also returns at once if shutdown is already `true`.
   - `fn store(&self) -> std::sync::MutexGuard<'_, Store>`, for the poller. Never hold it across `.await`; clippy's `await_holding_lock` enforces this.
   - `async fn github_for(&self, source_id: i64) -> Result<GitHub, ApiError>`, which reads the cache, or else reads the token from the `TokenStore` and the URL from the store. A missing token is `Auth` with the set-token message below.
   - Every `TokenStore` call (`set`, `get`, `delete`) runs in `tokio::task::spawn_blocking` on a clone of the `Arc`. Keychain calls block, and macOS can hold one open on an allow prompt.
@@ -699,7 +699,7 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
 Behavior per request:
 - `Ping` returns `Pong { version: env!("CARGO_PKG_VERSION") }`.
 - `AddSource`: validate the name, return `Conflict` if the name exists, build the URL with `api_url_for`, call `current_user`, `tokens.set`, then `insert_source(login)`. If `current_user` fails, nothing is stored and the error goes through `api_error`: only `Unauthorized` becomes `Auth`, so a DNS or TLS failure reads as `GitHub`, not as a bad token. If the insert fails, call `tokens.delete` (the source lock makes this safe). Emit `SourcesChanged` and return `Source`.
-- `SetToken`: `NotFound` if the source is missing. Verify with `current_user`, then `tokens.set`, `set_source_login`, drop the cached client, then `PollCommand::All`.
+- `SetToken`: `NotFound` if the source is missing. Verify with `current_user`, then `tokens.set`, `set_source_login`, drop the cached client, send `PollCommand::All` and emit `SourcesChanged` (the login changed).
 - `RemoveSource`: `NotFound` if missing. Collect the source's repo ids from `repos()`, delete the row (repos and PRs cascade), `tokens.delete`, drop the cached client, send `PollCommand::Removed(id)` for each removed repo, then emit `SourcesChanged` plus `RepoRemoved` for each.
 - `AddRepo`: `parse_full_name`, look up the source by name (`NotFound` if missing), return `Conflict` if the repo exists, `get_repo` (`NotFound` reads "repository <full_name> not found on <source>, or the token cannot see it"), insert using the canonical casing, `PollCommand::Added`, emit `RepoChanged`.
 - `RemoveRepo` returns `NotFound` if the id is missing. Otherwise it deletes the repo, sends `PollCommand::Removed` and emits `RepoRemoved`.
@@ -731,11 +731,14 @@ Behavior per request:
     // AddRepo{source:"nope", full_name:"a/b"} → Err kind NotFound; a catch-all GitHub mock with .expect(0) got no request
 }
 #[tokio::test] async fn unreachable_github_on_add_source_is_not_auth() {
-    // api_url pointing at a closed port (start a MockServer, take its uri, drop it) → Err kind GitHub, not Auth; nothing stored
+    // closed port: std::net::TcpListener::bind("127.0.0.1:0"), take local_addr().port(), drop the listener,
+    // api_url "http://127.0.0.1:{port}" → Err kind GitHub, not Auth; nothing stored.
+    // Not a dropped MockServer: MockServer::start() is pooled, so dropping it leaves the server listening
+    // for the next test to reuse. Never use it for closed-port tests.
 }
 #[tokio::test] async fn set_token_updates_login_and_requests_full_poll() {
-    // add source as "octo"; /user now returns "octo2"; SetToken{gh, t2} → ListSources login "octo2";
-    // tokens.get("gh") == "t2"; rx.try_recv() == Ok(PollCommand::All)
+    // add source as "octo"; let mut ev = svc.subscribe(); /user now returns "octo2"; SetToken{gh, t2} → ListSources login "octo2";
+    // tokens.get("gh") == "t2"; rx.try_recv() == Ok(PollCommand::All); ev.recv() == SourcesChanged
 }
 #[tokio::test] async fn subscribers_see_events_for_mutations() {
     // let mut ev = svc.subscribe(); add source → ev.recv()==SourcesChanged; add repo → RepoChanged{repo_id}
@@ -743,7 +746,7 @@ Behavior per request:
 #[tokio::test] async fn remove_source_deletes_token_and_cascades() {
     // add source gh and repo acme/widgets; let mut ev = svc.subscribe(); RemoveSource{gh} → Ok(Unit);
     // tokens.get("gh") is None; ListRepos is empty; ev yields SourcesChanged and RepoRemoved{repo.id};
-    // rx yields PollCommand::Removed(repo.id)
+    // rx: drain the earlier Added(repo.id), then the next command is PollCommand::Removed(repo.id)
 }
 #[tokio::test] async fn get_diff_too_large_names_web_url() {
     // seed repo and PR in store via apply_open_pulls; diff → 406 ⇒ Err{kind: DiffTooLarge, message contains html_url}
@@ -762,15 +765,16 @@ Behavior per request:
 
 **Files:**
 - Create: `crates/repoman-core/src/server.rs`
-- Modify: `crates/repoman-core/src/lib.rs`
+- Modify: `crates/repoman-core/src/lib.rs`, `crates/repoman-core/src/testing/mod.rs` (`within`)
 
 **Interfaces:**
 - Consumes: `Service` (Task 11), framing (Task 10), `Paths` (Task 3)
 - Produces:
   - `fn bind(paths: &Paths) -> Result<UnixListener, ServerError>` runs `check_socket_len`. If the socket file exists, it tries `std::os::unix::net::UnixStream::connect`. Success means `ServerError::AlreadyRunning`. Refused or not-a-socket means the file is removed and `bind` proceeds. After binding it sets permissions to `0600`.
-  - `async fn serve(listener: UnixListener, service: Arc<Service>) -> std::io::Result<()>` accepts until `service.shutdown_signal()` turns `true`, spawning each connection into a `JoinSet`. After shutdown it stops accepting, removes the socket file, then waits up to 2 s for the `JoinSet` to drain before returning. Without that wait the daemon's runtime drops as soon as `serve` returns, and the `Ok(Unit)` reply to `Shutdown` can be lost.
-  - Per connection: the first frame must be `Hello`. If the version differs, it replies `Err(VersionMismatch, "client protocol N, service protocol 1")` and closes. Then it loops `read_frame` → `handle` → `write_frame`. On `Subscribe` it calls `service.subscribe()` first and only then replies `Ok(Unit)`, so no event emitted after the client sees `Ok(Unit)` can be missed. It then forwards `broadcast` events as `ServerFrame::Event`. `RecvError::Lagged` sends `Event::Resync` and continues. The task ends when the client disconnects or on shutdown: while waiting for the next request or event it also selects on the shutdown signal, but a request already being handled (including `Shutdown` itself) still gets its reply written first. A malformed frame replies `Err(Invalid, ..)` and closes the connection.
+  - `async fn serve(listener: UnixListener, service: Arc<Service>) -> std::io::Result<()>` accepts until shutdown is `true` (one receiver taken before the loop, `wait_for` as in Task 11), spawning each connection into a `JoinSet`. After shutdown it stops accepting, removes the socket file, then waits up to 2 s for the `JoinSet` to drain before returning. Without that wait the daemon's runtime drops as soon as `serve` returns, and the `Ok(Unit)` reply to `Shutdown` can be lost.
+  - Per connection: the first frame must be `Hello`. If the version differs, it replies `Err(VersionMismatch, "client protocol N, service protocol 1")` and closes. Then it loops `read_frame` → `handle` → `write_frame`. On `Subscribe` it calls `service.subscribe()` first and only then replies `Ok(Unit)`, so no event emitted after the client sees `Ok(Unit)` can be missed. It then forwards `broadcast` events as `ServerFrame::Event`. `RecvError::Lagged` sends `Event::Resync` and continues. The task ends when the client disconnects or on shutdown: while waiting for the next request or event it also selects on the connection's own shutdown receiver (taken once when the connection starts), but a request already being handled (including `Shutdown` itself) still gets its reply written first. A malformed frame replies `Err(Invalid, ..)` and closes the connection.
   - `enum ServerError { AlreadyRunning, SocketPathTooLong(..), Io(std::io::Error) }`
+  - In `testing/mod.rs`: `async fn within<F: Future>(f: F) -> F::Output`, which is `tokio::time::timeout(Duration::from_secs(5), f)` and panics with "timed out" on expiry. Every test await that waits on the other side of a socket or channel (reading frames or events, `EventStream::next`, joining a task) goes through it, here and in Tasks 13-15, so a bug fails the test instead of hanging the run.
 
 - [ ] **Step 1: Write the failing tests** (raw `UnixStream` plus `read_frame`/`write_frame`, tempdir `Paths`)
 
@@ -783,7 +787,8 @@ Behavior per request:
 }
 #[tokio::test] async fn lagging_subscriber_gets_resync() {
     // default current_thread flavor (not multi_thread): subscribe, then emit 300 events in a plain loop with no
-    // .await, so the connection task cannot drain between sends and the 256-slot channel lags; read until Event::Resync
+    // .await, so the connection task cannot drain between sends and the 256-slot channel lags; read until Event::Resync,
+    // the whole read loop wrapped in within(..)
 }
 #[tokio::test] async fn bind_replaces_stale_socket() {
     // create socket with std UnixListener::bind then drop it (file remains) → bind(&paths) succeeds
@@ -841,9 +846,9 @@ Behavior per request:
 #[tokio::test] async fn event_stream_yields_events_and_ends_on_shutdown() {
     let d = TestDaemon::start().await; let mut ev = d.client().subscribe().await.unwrap();
     d.service.emit(Event::SourcesChanged);
-    assert!(matches!(ev.next().await, Some(Ok(Event::SourcesChanged))));
+    assert!(matches!(within(ev.next()).await, Some(Ok(Event::SourcesChanged))));
     d.client().shutdown().await.unwrap();
-    assert!(ev.next().await.is_none());
+    assert!(within(ev.next()).await.is_none());
 }
 ```
 
@@ -876,7 +881,7 @@ Behavior per request:
     3. Otherwise run `apply_open_pulls`. For each vanished number, `get_pull`: `merged_at` set means `Merged`, otherwise `Closed` (a 404 also means `Closed` at now). If `get_pull` says the PR is still `open` (the list lagged), leave its row alone and record the poll with etag `None`, so the next poll re-lists instead of getting a 304 that hides it. Any other `get_pull` error fails the poll through step 5, which keeps the old etag, so the next poll gets a fresh list and retries the lookup. Otherwise `record_poll(etag, now, None)`, where `etag` is what `list_open_pulls` returned, so a multi-page list clears the stored etag.
     4. Emit `PrChanged` for every change, then `RepoChanged`. Return `Changed` if there were any changes, else `Unchanged`.
     5. On error, map with `api_error(e, &source.name)`. `GitHubError::RateLimited { reset_at }` runs `record_poll(None, now, Some(msg))`, emits `RepoChanged` (no `PollFailed`, since nothing is broken) and returns `PollError::RateLimited { until: reset_at }`. Any other error runs `record_poll(None, now, Some(msg))`, emits `PollFailed` and `RepoChanged`, and returns `Failed(msg)`, where `msg` is the `ApiError` message (for `Unauthorized`, "token rejected for source <name>; run repoman-cli source set-token <name>").
-  - `async fn run(service: Arc<Service>, mut commands: mpsc::UnboundedReceiver<PollCommand>)` keeps a `HashMap<i64, (Instant /*due*/, Backoff)>` seeded from `store().repos()`, all due now. It loops on `select!` over `sleep_until` the earliest due time, `commands.recv()` and `service.shutdown_signal().changed()`. With an empty map the sleep branch is disabled (`if` guard), so `run` waits only on commands and shutdown, with no spin and no unwrap of a missing minimum. A closed command channel also returns. It polls due repos one at a time and reschedules each with `next_due`. `Now(id)`/`Added(id)` make a repo due now and reset its backoff, `All` re-reads `store().repos()` and makes every repo due now with a fresh backoff, `Removed` drops the entry, and shutdown returns. A `RateLimited` result also moves every other repo of that source to the same due time.
+  - `async fn run(service: Arc<Service>, mut commands: mpsc::UnboundedReceiver<PollCommand>)` keeps a `HashMap<i64 /*repo_id*/, Due>` with `struct Due { at: Instant, backoff: Backoff, source_id: i64 }`, seeded from `store().repos()`, all due now. `source_id` is what the rate-limit rule below groups by. It takes one shutdown receiver before the loop, checks `*rx.borrow()` at the top of each pass (shutdown may flip while `poll_repo` runs), and loops on `select!` over `sleep_until` the earliest due time, `commands.recv()` and `rx.wait_for(|s| *s)`. With an empty map the sleep branch is disabled (`if` guard), so `run` waits only on commands and shutdown, with no spin and no unwrap of a missing minimum. A closed command channel also returns. It polls due repos one at a time and reschedules each with `next_due`. `Now(id)`/`Added(id)` make a repo due now and reset its backoff (an id not yet in the map is read with `store().repo(id)` for its `source_id`, and ignored if gone), `All` re-reads `store().repos()` and makes every repo due now with a fresh backoff, `Removed` drops the entry, and shutdown returns. A `RateLimited` result also moves every other repo of that source to the same due time.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -931,7 +936,10 @@ Behavior per request:
     // pulls → 429 with retry-after: 60 → Err(RateLimited{until ≈ now+60s}), not Failed
 }
 #[tokio::test] async fn run_polls_on_refresh_and_stops_on_shutdown() {
-    // let rx = d.poll_commands.lock().unwrap().take().unwrap(); spawn run(d.service.clone(), rx); send Refresh{Some(id)} via client; wait for RepoChanged; client.shutdown(); run task finishes within 2s
+    // seed; let mut ev = d.service.subscribe(); let rx = d.poll_commands.lock().unwrap().take().unwrap();
+    // spawn run(d.service.clone(), rx). run polls every repo at start, so first await (within) that poll's RepoChanged.
+    // Then Refresh{Some(id)} via client → a second RepoChanged arrives (the next scheduled poll is ≥120 s away,
+    // so only Refresh can cause it). client.shutdown(); timeout(Duration::from_secs(2), handle) is Ok
 }
 ```
 
@@ -960,8 +968,8 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 - Produces:
   - `enum ServiceError { AlreadyRunning, Paths(PathsError), Store(StoreError), Server(ServerError), Io(std::io::Error) }`. `ServerError::AlreadyRunning` maps to `ServiceError::AlreadyRunning`.
   - `async fn daemon::run_service(paths: Paths, tokens: Arc<dyn TokenStore>, stop: impl Future<Output = ()> + Send + 'static) -> Result<(), ServiceError>`: `ensure_dirs`, then open `paths.lock` with `OpenOptions::new().create(true).write(true).truncate(false)` (an explicit `truncate` keeps `clippy::suspicious_open_options` quiet under `-D warnings`) and take `File::try_lock()` (std, stable since 1.89). If the lock is held it returns `ServiceError::AlreadyRunning`. Then `Store::open(&paths.db)`, `Service::new`, `server::bind`, spawn `poller::run`, and spawn a task that awaits `stop` and then calls `service.handle(Request::Shutdown)`. Run `server::serve` until shutdown, then drop the lock. `main` owns no `Service`, so this `stop` future is how a signal reaches it.
-  - `async fn daemon::shutdown_signal()` completes on `tokio::signal::ctrl_c()` or `tokio::signal::unix::signal(SignalKind::terminate())`, whichever comes first.
-  - `main`: `Paths::from_env()`, then a tracing subscriber to stderr (`RUST_LOG`, default `info`), then a multi-thread tokio runtime, then `run_service(paths, Arc::new(KeyringTokenStore::new()), daemon::shutdown_signal())`. `AlreadyRunning` prints "repoman-service is already running" and exits 0. Other errors exit 1.
+  - `fn daemon::shutdown_signal() -> std::io::Result<impl Future<Output = ()> + Send + 'static>` registers `signal(SignalKind::interrupt())` and `signal(SignalKind::terminate())` eagerly, when called, and returns a future that completes on whichever fires first. Not an `async fn`: tokio installs a handler only when `signal()` runs, so a lazy one leaves SIGTERM at its default (kill, non-zero exit) until the stop task is first polled, and `sigterm_shuts_down_cleanly` would race. It must be called inside the runtime.
+  - `main`: `Paths::from_env()`, then a tracing subscriber to stderr (`RUST_LOG`, default `info`), then a multi-thread tokio runtime, and inside `block_on`: `let stop = daemon::shutdown_signal()?;` before `run_service(paths, Arc::new(KeyringTokenStore::new()), stop)`. `AlreadyRunning` prints "repoman-service is already running" and exits 0. Other errors exit 1.
 
 - [ ] **Step 1: Write the failing tests** (`tests/daemon.rs`, spawning `env!("CARGO_BIN_EXE_repoman-service")` with `REPOMAN_HOME=<tempdir>`)
 
@@ -971,7 +979,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     let mut child = spawn_daemon(t.path());
     let c = wait_for(&paths).await;           // retries Client::ping for ≤5s
     c.shutdown().await.unwrap();
-    assert!(child.wait().unwrap().success());
+    assert!(child.wait_exit().success());
     assert!(!paths.socket.exists());
     assert!(paths.db.exists());
 }
@@ -989,6 +997,8 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     // spawn daemon, wait_for ping, send SIGTERM (`kill -TERM <pid>` via std::process::Command) → exits 0, socket removed
 }
 ```
+
+`spawn_daemon` returns a test-local `DaemonChild` guard that derefs to `std::process::Child`. Its `wait_exit()` polls `try_wait` every 50 ms and panics after 5 s (a blocking `wait()` cannot be timed out), and its `Drop` kills and reaps the child if it is still running, so a failed assertion never leaves a daemon behind. `client_auto_starts_daemon` has no `Child`, so its guard's `Drop` writes the `hello` and `shutdown` lines over a blocking `std::os::unix::net::UnixStream`, ignoring errors. Awaits in these tests go through `testing::within` (Task 12).
 
 - [ ] **Step 2: Run and confirm failure:** `cargo test -p repoman-service`
 - [ ] **Step 3: Implement `daemon.rs`, `main.rs`, the AGENTS.md line and the justfile recipes**
@@ -1116,7 +1126,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     - `OpenRepo(id)` sets `Screen::Prs { repo_id: id }`. Until Task 19 that screen renders a placeholder line. `Refresh` calls `client.refresh(None)`.
     - Any `Err` sets `error`. `view` shows it in a banner with a dismiss button that sends `DismissError`, which clears it.
   - `fn App::subscription(&self) -> Subscription<Message>` uses `Subscription::run(event_stream)`. `event_stream` is a free fn built on `iced::stream::channel`. It loops forever: `Client::new(&Paths::from_env()?)`, then `subscribe()`. On success it sends `Message::Event(Event::Resync)` once, then forwards each event. When the stream ends or errors it sends `Message::StreamLost`, sleeps 2 s and retries.
-  - `screens::repos::view(app: &App) -> Element<Message>` shows a header with a three-way filter (`DraftFilter::ALL` as buttons or a `pick_list`), a Refresh button and a connection indicator. Below it is a wrapping grid of cards, one per `RepoSummary`, showing `source_name`, `full_name()`, `open_count(filter)` labelled "open PRs", and `last_error` in red when set. Clicking a card sends `OpenRepo(id)`. The empty state reads "No watched repos. Add one with `repoman-cli repo add <source> <owner/name>`." (Task 21 adds "or the Add repo button".)
+  - `screens::repos::view(app: &App) -> Element<Message>` shows a header with a three-way filter (`DraftFilter::ALL` as buttons or a `pick_list`), a Refresh button and a connection indicator. Below it is a wrapping grid of cards, one per `RepoSummary`, showing `source_name`, `full_name()`, `open_count(filter)` labelled "open PRs", and `last_error` in red when set. Clicking a card sends `OpenRepo(id)`. While `repos_loading` is set the header shows "Loading…" (the view must read the field, or `dead_code` fails the bin target under `-D warnings`). `ReposLoaded` clears it. The empty state reads "No watched repos. Add one with `repoman-cli repo add <source> <owner/name>`." (Task 21 adds "or the Add repo button".)
 
 - [ ] **Step 1: Write the failing tests** (`app.rs` tests on `App` state only. `Task` is opaque in iced 0.14, so assert fields.)
 
@@ -1178,7 +1188,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
   - `App` gains `prs: Vec<PullRequest>` and `prs_loading: bool`
   - `Message` gains `PrsLoaded(i64 /*repo_id*/, Result<Vec<PullRequest>, String>)`, `OpenPr(i64, u64)` and `Back`
   - `Back` from `Prs` returns to `Repos` (Task 20 adds `Pr` → `Prs`). Until Task 20 adds `Screen::Pr`, `OpenPr` is handled as a no-op so the variant is constructed by the row click without a screen to go to.
-  - `OpenRepo(id)` sets `Screen::Prs`, clears `prs` and loads them with the current filter. `FilterChanged` on the PR screen reloads. `Event(PrChanged { change })` with `change.repo_id` matching the open repo reloads. `PrsLoaded` for a repo that is no longer open is ignored. The same ignore rule protects later screens from stale responses.
+  - `OpenRepo(id)` sets `Screen::Prs`, clears `prs` and loads them with the current filter. `FilterChanged` on the PR screen reloads. `Event(PrChanged { change })` with `change.repo_id` matching the open repo reloads, and so does `Event(Resync)` while this screen is open. `PrsLoaded` clears `prs_loading`; `view` shows "Loading…" while it is set. `PrsLoaded` for a repo that is no longer open is ignored. The same ignore rule protects later screens from stale responses.
   - `screens::prs::view(app: &App) -> Element<Message>` shows a header with a back button, `source full_name`, the same filter control and Refresh. Below it is a grid with one row per PR: `#number`, title, author, a "draft" badge, `head_sha[..7]` and relative `updated_at` ("3h ago"). Add `fn relative_time(t: DateTime<Utc>, now: DateTime<Utc>) -> String` to `repoman-core::model`, with a unit test there for `"just now"`, `"5m ago"`, `"3h ago"` and `"2d ago"`. Clicking a row sends `OpenPr`. The empty state reads "No open PRs match this filter."
 
 - [ ] **Step 1: Write the failing tests**
@@ -1214,7 +1224,7 @@ Plus the `relative_time` test in core.
   - `enum DiffState { NotLoaded, Loading, Loaded(Diff), Failed(String) }`
   - `App` gains `pr: Option<PullRequest>`, `diff: DiffState` and `collapsed: HashSet<usize>` (file indexes)
   - `Message` gains `PrLoaded((i64, u64), Result<PullRequest, String>)`, `DiffLoaded((i64, u64), Result<String, String>)` and `ToggleFile(usize)`
-  - `OpenPr(r, n)` sets `Screen::Pr` and loads the PR and the diff in parallel (`Task::batch`). `DiffLoaded(Ok(raw))` runs `parse(&raw)`, and every file with `line_count() > 400` starts collapsed. `Event(PrChanged { change })` for the open PR reloads the PR. If the kind is `HeadMoved`, the diff is reloaded too. Responses for a different `(repo_id, number)` are dropped.
+  - `OpenPr(r, n)` sets `Screen::Pr` and loads the PR and the diff in parallel (`Task::batch`). `DiffLoaded(Ok(raw))` runs `parse(&raw)`, and every file with `line_count() > 400` starts collapsed. `Event(PrChanged { change })` for the open PR reloads the PR. If the kind is `HeadMoved`, the diff is reloaded too. `Event(Resync)` while this screen is open reloads both the PR and the diff. Responses for a different `(repo_id, number)` are dropped.
   - `screens::pr::view` shows the back button, `#n title`, author, a draft or ready badge, `head_ref → base_ref @ sha7`, the web URL as selectable text, the body in a scrollable text block, and then `screens::diff::view`. A short "Review: not started" line holds the place for the later review-record panel.
   - `screens::diff::view(diff: &DiffState, collapsed: &HashSet<usize>) -> Element<Message>` shows one section per file: a header row with `display_path`, the status and `+a −d`, clickable to toggle. Expanded files show hunk headers, then lines in a monospace font with old and new line-number gutters. Added lines get a green tint and removed lines a red tint, and `Meta`/`NoNewline` lines are dimmed. `Binary` files show "Binary file not shown". `Failed(msg)` shows `msg` in a bordered notice. `Loading` shows "Loading diff…".
 
@@ -1256,7 +1266,7 @@ Plus the `relative_time` test in core.
 **Interfaces:**
 - Consumes: `Client::{sources, add_repo}`, `model::parse_full_name`
 - Produces:
-  - `struct AddRepoForm { open: bool, sources: Vec<Source>, source: Option<String>, full_name: String, submitting: bool, error: Option<String> }` (`Default`), as `App.add_repo`
+  - `struct AddRepoForm { open: bool, sources: Vec<Source>, source: Option<String>, full_name: String, submitting: bool, error: Option<String> }` (`Debug, Default, PartialEq`, which `success_resets_form` needs), as `App.add_repo`
   - `Message` gains `AddRepoOpen`, `AddRepoSources(Result<Vec<Source>, String>)`, `AddRepoSource(String)`, `AddRepoName(String)`, `AddRepoSubmit`, `AddRepoDone(Result<Repo, String>)` and `AddRepoCancel`
   - `AddRepoOpen` loads the sources and preselects the first. `AddRepoSubmit` validates with `parse_full_name` first and sets `error` locally without a round trip if invalid. `AddRepoDone(Ok)` closes and resets the form; the repo grid refreshes from the `RepoChanged` event. `AddRepoDone(Err)` keeps the form open with the error.
   - An "Add repo" button on the repo grid header opens an inline panel with a source `pick_list`, a `text_input` with the placeholder `owner/name`, and Add and Cancel buttons. With zero sources the panel reads "Add a source first: `repoman-cli source add <name> --kind github|emu|ghes`". The repo grid's empty state gains "or the Add repo button".
