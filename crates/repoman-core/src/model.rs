@@ -281,10 +281,14 @@ pub fn validate_source_name(name: &str) -> Result<(), ModelError> {
     }
 }
 
-/// Splits `"owner/name"` into its two parts.
+/// Splits `"owner/name"` into its two parts. Each part is ASCII letters,
+/// digits, `-`, `_` and `.`, and neither is `.` or `..`, so both are safe to
+/// put in a request path.
 pub fn parse_full_name(s: &str) -> Result<(String, String), ModelError> {
     let valid = |p: &str| {
         !p.is_empty()
+            && p != "."
+            && p != ".."
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
@@ -383,6 +387,16 @@ mod tests {
         for bad in ["acme", "acme/", "/w", "a/b/c", "acme widgets/x"] {
             assert!(parse_full_name(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn full_name_rejects_unsafe_path_segments() {
+        for bad in [
+            "./x", "x/.", "../x", "x/..", "a b/c", "a/b\tc", "a@b/c", "a/b:c", "a:b/c", "a/b/c",
+        ] {
+            assert!(parse_full_name(bad).is_err(), "{bad}");
+        }
+        assert!(parse_full_name("a.b/.github").is_ok());
+        assert!(parse_full_name("acme/...").is_ok());
     }
     #[test]
     fn draft_filter_defaults_to_ready_and_matches() {
