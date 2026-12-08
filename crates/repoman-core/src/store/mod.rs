@@ -1,9 +1,11 @@
 //! SQLite store for sources, repos and pull requests.
 
 mod migrate;
+mod pulls;
 mod repos;
 mod sources;
 
+pub use pulls::{ApplyOutcome, ClosedAs, PullInput};
 pub use sources::NewSource;
 
 use std::path::Path;
