@@ -86,7 +86,8 @@ pub struct AddSource {
     pub name: String,
     #[arg(long)]
     pub kind: SourceKind,
-    /// Host of a GitHub Enterprise server (`ghes` and `emu`).
+    /// Host of a GitHub Enterprise Server (`ghes` only; for an EMU data-residency
+    /// host, pass `--api-url`).
     #[arg(long)]
     pub host: Option<String>,
     /// Explicit REST API base URL, overriding the one derived from the kind and host.

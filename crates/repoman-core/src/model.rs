@@ -18,6 +18,11 @@ pub enum ModelError {
     InvalidFullName(String),
     #[error("a host is required for a GHES source")]
     MissingHost,
+    #[error(
+        "a host only applies to ghes sources, not {}; use --api-url for an EMU data-residency host",
+        .0.as_str()
+    )]
+    HostNotApplicable(SourceKind),
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
     #[error("refusing plain http for non-loopback URL: {0}")]
@@ -221,25 +226,52 @@ pub fn relative_time(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 const GITHUB_API: &str = "https://api.github.com/";
 
+/// Rejects a URL that carries a username or password. The error never
+/// echoes the URL, since that is the credential.
+fn reject_credentials(url: &Url) -> Result<(), ModelError> {
+    if url.username().is_empty() && url.password().is_none() {
+        Ok(())
+    } else {
+        Err(ModelError::InvalidUrl(
+            "credentials are not allowed in the URL; the token is stored separately".into(),
+        ))
+    }
+}
+
 /// Builds the API base URL for a source. An override replaces the derived URL
 /// for any kind (this also covers EMU data-residency hosts on `*.ghe.com`).
+/// A host applies to GHES only. Credentials in the URL or host are refused.
 /// The result always ends in `/`; plain http is only accepted for loopback.
 pub fn api_url_for(
     kind: SourceKind,
     host: Option<&str>,
     override_url: Option<&str>,
 ) -> Result<Url, ModelError> {
+    let host = host.filter(|h| !h.is_empty());
+    if host.is_some() && kind != SourceKind::Ghes {
+        return Err(ModelError::HostNotApplicable(kind));
+    }
     let mut url = if let Some(raw) = override_url {
-        Url::parse(raw).map_err(|e| ModelError::InvalidUrl(format!("{raw}: {e}")))?
+        let url = Url::parse(raw).map_err(|e| {
+            // Do not echo input that may hold a credential.
+            let shown = if raw.contains('@') { "<redacted>" } else { raw };
+            ModelError::InvalidUrl(format!("{shown}: {e}"))
+        })?;
+        reject_credentials(&url)?;
+        url
     } else {
         match kind {
             SourceKind::GitHub | SourceKind::Emu => {
                 Url::parse(GITHUB_API).expect("constant URL is valid")
             }
             SourceKind::Ghes => {
-                let host = host
-                    .filter(|h| !h.is_empty())
-                    .ok_or(ModelError::MissingHost)?;
+                let host = host.ok_or(ModelError::MissingHost)?;
+                if host.contains('@') {
+                    return Err(ModelError::InvalidUrl(
+                        "credentials are not allowed in the host; the token is stored separately"
+                            .into(),
+                    ));
+                }
                 let url = Url::parse(&format!("https://{host}/api/v3/"))
                     .map_err(|e| ModelError::InvalidUrl(format!("{host}: {e}")))?;
                 if url.path() != "/api/v3/" || url.query().is_some() || url.fragment().is_some() {
@@ -392,6 +424,43 @@ mod tests {
             api_url_for(SourceKind::GitHub, None, Some("http://ghe.example.com")),
             Err(ModelError::InsecureUrl(_))
         ));
+    }
+    #[test]
+    fn credentials_in_the_url_are_rejected_without_echoing_them() {
+        let cases = [
+            (
+                SourceKind::Ghes,
+                None,
+                Some("https://user:SECRET@ghe.example.com/api/v3"),
+            ),
+            (
+                SourceKind::GitHub,
+                None,
+                Some("https://SECRET@api.github.com"),
+            ),
+            (SourceKind::Ghes, Some("user:SECRET@ghe.example.com"), None),
+            (SourceKind::Ghes, Some("SECRET@ghe.example.com"), None),
+        ];
+        for (kind, host, url) in cases {
+            let r = api_url_for(kind, host, url);
+            let Err(e @ ModelError::InvalidUrl(_)) = &r else {
+                panic!("{host:?} {url:?}: {r:?}");
+            };
+            assert!(!e.to_string().contains("SECRET"), "{e}");
+        }
+    }
+    #[test]
+    fn host_is_rejected_for_kinds_that_ignore_it() {
+        for kind in [SourceKind::GitHub, SourceKind::Emu] {
+            let r = api_url_for(kind, Some("acme.ghe.com"), None);
+            assert_eq!(r, Err(ModelError::HostNotApplicable(kind)));
+            let r = api_url_for(kind, Some("acme.ghe.com"), Some("https://api.acme.ghe.com"));
+            assert_eq!(r, Err(ModelError::HostNotApplicable(kind)));
+        }
+        let msg = ModelError::HostNotApplicable(SourceKind::Emu).to_string();
+        assert!(msg.contains("--api-url"), "{msg}");
+        // An empty host counts as no host.
+        assert!(api_url_for(SourceKind::GitHub, Some(""), None).is_ok());
     }
     #[test]
     fn source_names_are_short_lowercase_slugs() {
