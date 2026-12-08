@@ -4,6 +4,7 @@ pub mod client;
 pub mod daemon;
 pub mod diff;
 pub mod github;
+pub mod gor_login;
 pub mod model;
 pub mod paths;
 pub mod poller;

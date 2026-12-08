@@ -16,6 +16,7 @@ chrono.workspace = true
 directories.workspace = true
 rusqlite.workspace = true
 keyring.workspace = true
+gor-core.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tracing.workspace = true
