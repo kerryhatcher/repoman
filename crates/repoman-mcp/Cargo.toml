@@ -1,0 +1,17 @@
+[package]
+name = "repoman-mcp"
+description = "MCP server for repoman"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+repoman-core.workspace = true
+anyhow.workspace = true
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
+
+[lints]
+workspace = true
