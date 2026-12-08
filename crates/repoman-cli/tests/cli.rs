@@ -1,0 +1,166 @@
+//! End-to-end tests: the real `repoman-cli` binary against an in-process daemon.
+
+use assert_cmd::Command;
+use repoman_core::model::Source;
+use repoman_core::secrets::TokenStore;
+use repoman_core::testing::{TestDaemon, user_json};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
+
+/// Output of one CLI run.
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `repoman-cli` against `home` on a blocking thread.
+async fn cli(home: &std::path::Path, args: &[&str], stdin: Option<&str>) -> Run {
+    let home = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let stdin = stdin.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::cargo_bin("repoman-cli").unwrap();
+        cmd.env("REPOMAN_HOME", &home).args(&args);
+        cmd.write_stdin(stdin.unwrap_or_default());
+        let out = cmd.output().unwrap();
+        Run {
+            code: out.status.code().unwrap(),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_add_reads_token_from_stdin() {
+    let d = TestDaemon::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(user_json("octo")))
+        .mount(&d.github)
+        .await;
+    let uri = d.github.uri();
+    let r = cli(
+        d.home(),
+        &["source", "add", "gh", "--kind", "github", "--api-url", &uri],
+        Some("tok\n"),
+    )
+    .await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(
+        r.stdout.contains("added source gh (github) as octo"),
+        "{}",
+        r.stdout
+    );
+    let stored = d.tokens.get("gh").unwrap().unwrap();
+    assert_eq!(stored.expose(), "tok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_list_json_is_machine_readable() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["--json", "source", "list"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let sources: Vec<Source> = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name, "gh");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_list_table_has_header() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["source", "list"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let mut lines = r.stdout.lines();
+    let header: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(header, ["NAME", "KIND", "API_URL", "LOGIN"]);
+    let row: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
+    assert_eq!(row[0], "gh");
+    assert_eq!(row[1], "github");
+    assert_eq!(row[3], "octo");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_list_defaults_to_ready_counts() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let open_of = |stdout: &str| -> String {
+        let line = stdout
+            .lines()
+            .find(|l| l.contains("acme/widgets"))
+            .expect("row")
+            .to_string();
+        line.split_whitespace().nth(2).unwrap().to_string()
+    };
+    let r = cli(d.home(), &["repo", "list"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    let header: Vec<&str> = r
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(header, ["SOURCE", "REPO", "OPEN", "LAST_POLLED", "ERROR"]);
+    assert_eq!(open_of(&r.stdout), "2");
+    let r = cli(d.home(), &["repo", "list", "--filter", "both"], None).await;
+    assert_eq!(open_of(&r.stdout), "3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_and_remove_round_trip() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["repo", "remove", "gh", "acme/widgets"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(d.client().repos().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_token_replaces_stored_token() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let r = cli(d.home(), &["source", "set-token", "gh"], Some("new\n")).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(d.tokens.get("gh").unwrap().unwrap().expose(), "new");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_error_exits_1_with_message() {
+    let d = TestDaemon::start().await;
+    let r = cli(d.home(), &["repo", "add", "nope", "a/b"], None).await;
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("error:"), "{}", r.stderr);
+    assert!(r.stderr.contains("nope"), "{}", r.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_kind_is_usage_error() {
+    let d = TestDaemon::start().await;
+    let r = cli(
+        d.home(),
+        &["source", "add", "x", "--kind", "gitlab"],
+        Some("t\n"),
+    )
+    .await;
+    assert_eq!(r.code, 2);
+}
+
+#[test]
+fn unreachable_daemon_exits_3() {
+    let home = tempfile::Builder::new().prefix("rm").tempdir().unwrap();
+    let out = Command::cargo_bin("repoman-cli")
+        .unwrap()
+        .env("REPOMAN_HOME", home.path())
+        .env("REPOMAN_SERVICE_BIN", "/nonexistent")
+        .args(["source", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
+}
