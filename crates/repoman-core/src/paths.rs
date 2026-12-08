@@ -109,7 +109,10 @@ mod tests {
     fn ensure_dirs_tightens_an_existing_directory() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().join("existing");
-        std::fs::DirBuilder::new().mode(0o755).create(&home).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&home)
+            .unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
         let p = Paths::in_dir(&home);
         p.ensure_dirs().unwrap();
@@ -128,6 +131,8 @@ mod tests {
 
     #[test]
     fn short_socket_path_is_accepted() {
-        Paths::in_dir(Path::new("/tmp/rm")).check_socket_len().unwrap();
+        Paths::in_dir(Path::new("/tmp/rm"))
+            .check_socket_len()
+            .unwrap();
     }
 }
