@@ -1,5 +1,6 @@
 //! Core library for repoman.
 
+pub mod client;
 pub mod diff;
 pub mod github;
 pub mod model;
