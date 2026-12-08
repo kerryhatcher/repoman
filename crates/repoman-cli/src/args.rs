@@ -71,10 +71,22 @@ pub enum ServiceCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum SourceCommand {
-    /// Add a source. The token is read from stdin, or prompted for on a terminal.
+    /// Add a source. The token is read from stdin, prompted for on a terminal,
+    /// or taken from a `gor auth login` with `--gor-host`.
     Add(AddSource),
-    /// Replace a source's token. The token is read like `source add`.
-    SetToken { name: String },
+    /// Replace a source's token. The token is read like `source add`, or taken
+    /// from a `gor auth login` with `--from-gor` or `--gor-host`.
+    SetToken {
+        name: String,
+        /// Take the token from gor's login for this source's host.
+        #[arg(long, conflicts_with = "gor_host")]
+        from_gor: bool,
+        /// Take the token from gor's login for this host.
+        #[arg(long)]
+        gor_host: Option<String>,
+    },
+    /// List the logins stored by `gor auth login` that a source can reuse.
+    GorLogins,
     /// List sources.
     List,
     /// Remove a source and its watched repos.
@@ -84,8 +96,17 @@ pub enum SourceCommand {
 #[derive(Debug, Args)]
 pub struct AddSource {
     pub name: String,
-    #[arg(long)]
-    pub kind: SourceKind,
+    /// Required unless `--gor-host` is given, which derives it from the host.
+    #[arg(
+        long,
+        required_unless_present = "gor_host",
+        conflicts_with = "gor_host"
+    )]
+    pub kind: Option<SourceKind>,
+    /// Use gor's stored login for this host as the token, and derive the kind
+    /// and host from it. See `source gor-logins`.
+    #[arg(long, conflicts_with = "host")]
+    pub gor_host: Option<String>,
     /// Host of a GitHub Enterprise Server (`ghes` only; for an EMU data-residency
     /// host, pass `--api-url`).
     #[arg(long)]

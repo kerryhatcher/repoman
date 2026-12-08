@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use repoman_core::client::{Client, ClientError, connect_or_start};
+use repoman_core::gor_login;
 use repoman_core::paths::Paths;
 use repoman_core::secrets::Token;
 
@@ -97,13 +98,51 @@ fn read_token(name: &str) -> Result<Token, Failure> {
     Ok(Token::new(token))
 }
 
+/// Reads gor's stored token for `host`, or explains how to create one.
+async fn gor_token(host: &str) -> Result<Token, Failure> {
+    gor_login::token_for(host)
+        .await
+        .map_err(|e| Failure::Usage(e.to_string()))?
+        .ok_or_else(|| {
+            Failure::Usage(format!(
+                "gor has no login for {host}; run: gor auth login --hostname {host}"
+            ))
+        })
+}
+
+async fn gor_logins(json: bool) -> Result<String, Failure> {
+    let logins = gor_login::stored_logins()
+        .await
+        .map_err(|e| Failure::Usage(e.to_string()))?;
+    Ok(if json {
+        output::json(&logins)
+    } else if logins.is_empty() {
+        "no gor logins found; run: gor auth login --hostname <host>".to_owned()
+    } else {
+        output::gor_logins_table(&logins)
+    })
+}
+
 async fn run(cli: Cli) -> Result<String, Failure> {
     let paths = Paths::from_env().map_err(|e| Failure::Unreachable(e.to_string()))?;
     let json = cli.json;
+    // Listing gor's logins is local; it must not start a service.
+    if let Command::Source(SourceCommand::GorLogins) = cli.command {
+        return gor_logins(json).await;
+    }
     // Read the token before starting the service, so a bad stdin fails fast.
+    // `set-token --from-gor` needs the source's URL, so it reads in `source`.
     let token = match &cli.command {
-        Command::Source(SourceCommand::Add(a)) => Some(read_token(&a.name)?),
-        Command::Source(SourceCommand::SetToken { name }) => Some(read_token(name)?),
+        Command::Source(SourceCommand::Add(a)) => Some(match &a.gor_host {
+            Some(host) => gor_token(host).await?,
+            None => read_token(&a.name)?,
+        }),
+        Command::Source(SourceCommand::SetToken {
+            gor_host: Some(host),
+            ..
+        }) => Some(gor_token(host).await?),
+        Command::Source(SourceCommand::SetToken { from_gor: true, .. }) => None,
+        Command::Source(SourceCommand::SetToken { name, .. }) => Some(read_token(name)?),
         _ => None,
     };
     // Stopping must not start a service just to stop it.
@@ -213,8 +252,18 @@ async fn source(
     match cmd {
         SourceCommand::Add(a) => {
             let token = token.expect("token read for source add");
+            // `--gor-host` fills in what the flags left out; `--api-url` still wins.
+            let (kind, host, derived_url) = match (&a.gor_host, a.kind) {
+                (Some(h), _) => {
+                    let p = gor_login::source_params(h);
+                    (p.kind, p.host, p.api_url)
+                }
+                (None, Some(kind)) => (kind, a.host, None),
+                (None, None) => unreachable!("clap requires --kind without --gor-host"),
+            };
+            let api_url = a.api_url.or(derived_url);
             let s = client
-                .add_source(a.name, a.kind, a.host, a.api_url, token)
+                .add_source(a.name, kind, host, api_url, token)
                 .await?;
             Ok(if json {
                 output::json(&s)
@@ -227,11 +276,19 @@ async fn source(
                 )
             })
         }
-        SourceCommand::SetToken { name } => {
-            let token = token.expect("token read for set-token");
+        SourceCommand::SetToken { name, from_gor, .. } => {
+            let token = match token {
+                Some(token) => token,
+                None => {
+                    debug_assert!(from_gor);
+                    let host = gor_host_of(client, &name).await?;
+                    gor_token(&host).await?
+                }
+            };
             client.set_token(name.clone(), token).await?;
             Ok(done(json, format!("updated token for {name}")))
         }
+        SourceCommand::GorLogins => unreachable!("handled before connecting"),
         SourceCommand::List => {
             let sources = client.sources().await?;
             Ok(if json {
@@ -245,6 +302,21 @@ async fn source(
             Ok(done(json, format!("removed source {name}")))
         }
     }
+}
+
+/// The gor host that holds the token for source `name`, from its API URL.
+async fn gor_host_of(client: &Client, name: &str) -> Result<String, Failure> {
+    let sources = client.sources().await?;
+    let source = sources
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| Failure::Api(format!("no source named {name}")))?;
+    gor_login::host_for_api_url(&source.api_url).ok_or_else(|| {
+        Failure::Usage(format!(
+            "cannot tell which gor host matches {}; pass --gor-host <host>",
+            source.api_url
+        ))
+    })
 }
 
 async fn repo(client: &Client, cmd: RepoCommand, json: bool) -> Result<String, Failure> {

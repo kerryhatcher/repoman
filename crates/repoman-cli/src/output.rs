@@ -1,5 +1,6 @@
 //! Table and JSON rendering.
 
+use repoman_core::gor_login::GorLogin;
 use repoman_core::model::{DraftFilter, PrState, PullRequest, Repo, RepoSummary, Source};
 
 /// Renders `rows` under `header` as left-aligned columns padded to the widest cell.
@@ -43,6 +44,20 @@ pub fn sources_table(sources: &[Source]) -> String {
         })
         .collect();
     table(&["NAME", "KIND", "API_URL", "LOGIN"], &rows)
+}
+
+pub fn gor_logins_table(logins: &[GorLogin]) -> String {
+    let rows: Vec<Vec<String>> = logins
+        .iter()
+        .map(|l| {
+            vec![
+                l.host.clone(),
+                l.user.clone().unwrap_or_else(|| "-".into()),
+                l.suggested_name(),
+            ]
+        })
+        .collect();
+    table(&["HOST", "USER", "SUGGESTED_NAME"], &rows)
 }
 
 pub fn repos_table(repos: &[RepoSummary], filter: DraftFilter) -> String {

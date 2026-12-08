@@ -16,12 +16,27 @@ struct Run {
 
 /// Runs `repoman-cli` against `home` on a blocking thread.
 async fn cli(home: &std::path::Path, args: &[&str], stdin: Option<&str>) -> Run {
+    cli_with_gor(home, None, args, stdin).await
+}
+
+/// Like [`cli`], with gor's config directory redirected into `gor_home`.
+async fn cli_with_gor(
+    home: &std::path::Path,
+    gor_home: Option<&std::path::Path>,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> Run {
     let home = home.to_path_buf();
+    let gor_home = gor_home.map(std::path::Path::to_path_buf);
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let stdin = stdin.map(str::to_string);
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::cargo_bin("repoman-cli").unwrap();
         cmd.env("REPOMAN_HOME", &home).args(&args);
+        if let Some(gor_home) = gor_home {
+            cmd.env("HOME", &gor_home)
+                .env("XDG_CONFIG_HOME", gor_home.join(".config"));
+        }
         cmd.write_stdin(stdin.unwrap_or_default());
         let out = cmd.output().unwrap();
         Run {
@@ -32,6 +47,21 @@ async fn cli(home: &std::path::Path, args: &[&str], stdin: Option<&str>) -> Run 
     })
     .await
     .unwrap()
+}
+
+/// A fake home holding a `gor` login for `fake.invalid`, in both places gor
+/// looks for its config (`~/Library/Application Support` and `~/.config`).
+fn gor_home() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("gor").tempdir().unwrap();
+    let hosts = "hosts:\n  fake.invalid:\n    token: gor-secret\n    user: octo\n  nouser.invalid:\n    token: other-secret\n";
+    for cfg in [
+        dir.path().join("Library/Application Support"),
+        dir.path().join(".config"),
+    ] {
+        std::fs::create_dir_all(cfg.join("gor")).unwrap();
+        std::fs::write(cfg.join("gor/hosts.yml"), hosts).unwrap();
+    }
+    dir
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -289,4 +319,147 @@ fn service_stop_when_not_running_is_ok() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gor_logins_lists_hosts_without_tokens() {
+    let d = TestDaemon::start().await;
+    let g = gor_home();
+    let r = cli_with_gor(d.home(), Some(g.path()), &["source", "gor-logins"], None).await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(r.stdout.contains("fake.invalid"), "{}", r.stdout);
+    assert!(r.stdout.contains("octo"), "{}", r.stdout);
+    assert!(r.stdout.contains("fake-invalid"), "{}", r.stdout);
+    assert!(!r.stdout.contains("gor-secret"), "{}", r.stdout);
+
+    let r = cli_with_gor(
+        d.home(),
+        Some(g.path()),
+        &["--json", "source", "gor-logins"],
+        None,
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2, "{}", r.stdout);
+    assert!(!r.stdout.contains("secret"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gor_logins_with_none_says_how_to_log_in() {
+    let d = TestDaemon::start().await;
+    let empty = tempfile::Builder::new().prefix("gor").tempdir().unwrap();
+    let r = cli_with_gor(
+        d.home(),
+        Some(empty.path()),
+        &["source", "gor-logins"],
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(r.stdout.contains("gor auth login"), "{}", r.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_add_with_gor_host_uses_gors_token() {
+    let d = TestDaemon::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(header("authorization", "Bearer gor-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(user_json("octo")))
+        .mount(&d.github)
+        .await;
+    let g = gor_home();
+    let uri = d.github.uri();
+    let r = cli_with_gor(
+        d.home(),
+        Some(g.path()),
+        &[
+            "source",
+            "add",
+            "work",
+            "--gor-host",
+            "fake.invalid",
+            "--api-url",
+            &uri,
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert!(
+        r.stdout.contains("added source work (ghes) as octo"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        d.tokens.get("work").unwrap().unwrap().expose(),
+        "gor-secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn source_add_with_unknown_gor_host_names_the_fix() {
+    let d = TestDaemon::start().await;
+    let g = gor_home();
+    let r = cli_with_gor(
+        d.home(),
+        Some(g.path()),
+        &["source", "add", "x", "--gor-host", "missing.invalid"],
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .contains("gor auth login --hostname missing.invalid"),
+        "{}",
+        r.stderr
+    );
+    assert!(d.client().sources().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gor_host_conflicts_with_kind_and_host() {
+    let d = TestDaemon::start().await;
+    for extra in [["--kind", "github"], ["--host", "a.invalid"]] {
+        let mut args = vec!["source", "add", "x", "--gor-host", "fake.invalid"];
+        args.extend(extra);
+        let r = cli(d.home(), &args, None).await;
+        assert_eq!(r.code, 2, "{extra:?}: {}", r.stderr);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_token_with_gor_host_replaces_stored_token() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let g = gor_home();
+    let r = cli_with_gor(
+        d.home(),
+        Some(g.path()),
+        &["source", "set-token", "gh", "--gor-host", "nouser.invalid"],
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 0, "stderr: {}", r.stderr);
+    assert_eq!(
+        d.tokens.get("gh").unwrap().unwrap().expose(),
+        "other-secret"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_token_from_gor_needs_a_recognisable_url() {
+    let d = TestDaemon::start().await;
+    d.seed().await;
+    let g = gor_home();
+    let r = cli_with_gor(
+        d.home(),
+        Some(g.path()),
+        &["source", "set-token", "gh", "--from-gor"],
+        None,
+    )
+    .await;
+    assert_eq!(r.code, 2, "stderr: {}", r.stderr);
+    assert!(r.stderr.contains("--gor-host"), "{}", r.stderr);
 }
