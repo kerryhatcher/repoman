@@ -20,6 +20,9 @@ use crate::service::{Service, stopped};
 
 /// How long `serve` waits for open connections to finish after shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Pause after a failed `accept`, so a persistent error (such as running out
+/// of file descriptors) does not spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Errors from binding the socket.
 #[derive(Debug, thiserror::Error)]
@@ -66,36 +69,64 @@ fn remove_if_present(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// A source of incoming connections; a seam so tests can inject accept errors.
+trait Accept {
+    fn accept_stream(&self) -> impl Future<Output = std::io::Result<UnixStream>> + Send;
+}
+
+impl Accept for UnixListener {
+    async fn accept_stream(&self) -> std::io::Result<UnixStream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
 /// Accepts connections until shutdown, then removes the socket and gives open
 /// connections up to [`DRAIN_TIMEOUT`] to write their last replies.
+///
+/// A failed `accept` is logged and retried; only failing to remove the socket
+/// is returned, and only after the drain.
 pub async fn serve(listener: UnixListener, service: Arc<Service>) -> std::io::Result<()> {
     let socket = listener
         .local_addr()?
         .as_pathname()
         .map(std::path::Path::to_path_buf);
+    serve_on(listener, socket, service).await
+}
+
+async fn serve_on(
+    listener: impl Accept,
+    socket: Option<std::path::PathBuf>,
+    service: Arc<Service>,
+) -> std::io::Result<()> {
     let mut rx = service.shutdown_signal();
     let mut tasks = JoinSet::new();
-    let result = loop {
+    loop {
         tokio::select! {
-            () = stopped(&mut rx) => break Ok(()),
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            () = stopped(&mut rx) => break,
+            accepted = listener.accept_stream() => match accepted {
+                Ok(stream) => {
                     tasks.spawn(connection(stream, Arc::clone(&service)));
                 }
-                Err(e) => break Err(e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "accepting a connection failed; retrying");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
             },
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
-    };
+    }
     drop(listener);
-    if let Some(socket) = socket {
-        remove_if_present(&socket)?;
+    // Remove the socket first so new clients see the service as gone, but
+    // drain before reporting a failure: dropping `tasks` would abort replies.
+    let removed = socket.map_or(Ok(()), |s| remove_if_present(&s));
+    if let Err(e) = &removed {
+        tracing::warn!(error = %e, "removing the socket failed");
     }
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}
     })
     .await;
-    result
+    removed
 }
 
 fn api_err(kind: ErrorKind, message: impl Into<String>) -> ApiError {
@@ -474,6 +505,84 @@ mod tests {
         assert_eq!(c.call(Request::Shutdown).await.unwrap(), ResponseBody::Unit);
         within(s.task).await.unwrap().unwrap();
         assert!(!s.paths.socket.exists());
+    }
+
+    /// A listener whose first `fails` accepts return an error.
+    struct Flaky {
+        inner: UnixListener,
+        fails: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Accept for Flaky {
+        async fn accept_stream(&self) -> std::io::Result<UnixStream> {
+            let left = self.fails.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 {
+                self.fails
+                    .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err(std::io::Error::other("injected accept failure"));
+            }
+            self.inner.accept_stream().await
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_error_does_not_stop_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(dir.path());
+        let (svc, _poll) = Service::new(
+            Store::open_in_memory().unwrap(),
+            Arc::new(MemoryTokenStore::default()),
+        );
+        let listener = Flaky {
+            inner: bind(&paths).unwrap(),
+            fails: 2.into(),
+        };
+        let task = tokio::spawn(serve_on(
+            listener,
+            Some(paths.socket.clone()),
+            Arc::clone(&svc),
+        ));
+        let mut c = Client::ready(&paths).await;
+        assert!(c.call(Request::Ping).await.is_ok());
+        assert_eq!(c.call(Request::Shutdown).await.unwrap(), ResponseBody::Unit);
+        within(task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_socket_removal_still_drains_in_flight_requests() {
+        let s = start();
+        let gh = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/user"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(crate::testing::user_json("octo"))
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .mount(&gh)
+            .await;
+        let mut slow = Client::ready(&s.paths).await;
+        slow.send(&Request::AddSource {
+            name: "gh".into(),
+            kind: crate::model::SourceKind::GitHub,
+            host: None,
+            api_url: Some(gh.uri()),
+            token: crate::secrets::Token::new("t1"),
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A read-only directory makes removing the socket fail.
+        let home = s.paths.home.clone();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut c = Client::ready(&s.paths).await;
+        assert_eq!(c.call(Request::Shutdown).await.unwrap(), ResponseBody::Unit);
+        let reply = slow.recv().await;
+        let served = within(s.task).await.unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(reply, Some(ServerFrame::Response { result: Ok(_) })),
+            "{reply:?}"
+        );
+        assert!(served.is_err(), "removal error should be reported");
     }
 
     #[tokio::test]

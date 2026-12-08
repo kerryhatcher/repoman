@@ -18,6 +18,7 @@ rusqlite.workspace = true
 keyring.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 wiremock = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 

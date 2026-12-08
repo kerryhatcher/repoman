@@ -222,6 +222,7 @@ fn github_failed(service: &Service, repo_id: i64, source: &str, e: GitHubError) 
     let msg = api_error(e, source).message;
     match rate_limited {
         Some(until) => {
+            tracing::warn!(repo_id, %until, "poll rate limited");
             let _ = service
                 .store()
                 .record_poll(repo_id, None, Utc::now(), Some(&msg));
@@ -234,6 +235,7 @@ fn github_failed(service: &Service, repo_id: i64, source: &str, e: GitHubError) 
 
 /// Records `msg` as the repo's error (keeping its etag) and announces it.
 fn fail(service: &Service, repo_id: i64, msg: String) -> PollError {
+    tracing::warn!(repo_id, error = %msg, "poll failed");
     let _ = service
         .store()
         .record_poll(repo_id, None, Utc::now(), Some(&msg));
@@ -275,7 +277,9 @@ impl Due {
 /// Every watched repo, due now with a fresh backoff.
 fn all_due(service: &Service) -> Option<HashMap<i64, Due>> {
     let repos = service.store().repos();
-    let repos = repos.ok()?;
+    let repos = repos
+        .inspect_err(|e| tracing::warn!(error = %e, "reading watched repos failed"))
+        .ok()?;
     Some(
         repos
             .into_iter()
