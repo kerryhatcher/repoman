@@ -223,27 +223,41 @@ fn github_failed(service: &Service, repo_id: i64, source: &str, e: GitHubError) 
     match rate_limited {
         Some(until) => {
             tracing::warn!(repo_id, %until, "poll rate limited");
-            let _ = service
-                .store()
-                .record_poll(repo_id, None, Utc::now(), Some(&msg));
-            service.emit(Event::RepoChanged { repo_id });
+            if record_error(service, repo_id, &msg) {
+                service.emit(Event::RepoChanged { repo_id });
+            }
             PollError::RateLimited { until }
         }
         None => fail(service, repo_id, msg),
     }
 }
 
-/// Records `msg` as the repo's error (keeping its etag) and announces it.
-fn fail(service: &Service, repo_id: i64, msg: String) -> PollError {
-    tracing::warn!(repo_id, error = %msg, "poll failed");
-    let _ = service
+/// Records `msg` as the repo's error, keeping its etag. `false` means the
+/// repo was removed, so there is nothing to announce.
+fn record_error(service: &Service, repo_id: i64, msg: &str) -> bool {
+    let recorded = service
         .store()
-        .record_poll(repo_id, None, Utc::now(), Some(&msg));
-    service.emit(Event::PollFailed {
-        repo_id,
-        message: msg.clone(),
-    });
-    service.emit(Event::RepoChanged { repo_id });
+        .record_poll(repo_id, None, Utc::now(), Some(msg));
+    match recorded {
+        Err(StoreError::NotFound(_)) => false,
+        Err(e) => {
+            tracing::warn!(repo_id, error = %e, "recording a poll error failed");
+            true
+        }
+        Ok(()) => true,
+    }
+}
+
+/// Records `msg` as the repo's error and announces it, unless the repo is gone.
+fn fail(service: &Service, repo_id: i64, msg: String) -> PollError {
+    if record_error(service, repo_id, &msg) {
+        tracing::warn!(repo_id, error = %msg, "poll failed");
+        service.emit(Event::PollFailed {
+            repo_id,
+            message: msg.clone(),
+        });
+        service.emit(Event::RepoChanged { repo_id });
+    }
     PollError::Failed(msg)
 }
 
@@ -712,6 +726,24 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn failure_after_repo_removed_emits_nothing() {
+        let d = TestDaemon::start().await;
+        let seed = d.seed().await;
+        d.service.store().delete_repo(seed.repo.id).unwrap();
+        let mut ev = d.service.subscribe();
+        fail(&d.service, seed.repo.id, "boom".into());
+        github_failed(
+            &d.service,
+            seed.repo.id,
+            "gh",
+            GitHubError::RateLimited {
+                reset_at: Utc::now(),
+            },
+        );
+        assert_eq!(drain(&mut ev), vec![]);
     }
 
     #[tokio::test]
