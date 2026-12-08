@@ -528,6 +528,7 @@ Also expose `KeyringTokenStore::with_service(&str)` so the ignored test never to
   - `struct Pull { number: u64, title: String, author: String, state: String, draft: bool, head_sha: String, head_ref: String, base_ref: String, body: Option<String>, html_url: String, created_at: DateTime<Utc>, updated_at: DateTime<Utc>, closed_at: Option<DateTime<Utc>>, merged_at: Option<DateTime<Utc>> }`, deserialized from GitHub JSON through a private wire struct, and `impl From<&Pull> for PullInput`
   - `enum Conditional<T> { NotModified, Modified { value: T, etag: Option<String> } }`
   - `async fn list_open_pulls(&self, owner: &str, name: &str, etag: Option<&str>) -> Result<Conditional<Vec<Pull>>, GitHubError>` uses `GET repos/{o}/{r}/pulls?state=open&per_page=100` and sends `If-None-Match` on page 1 only. A 304 on page 1 returns `NotModified`. Otherwise it follows `Link: <...>; rel="next"` until there is none. A `next` URL that was already requested, or a 101st page, is `GitHubError::Decode` (a loop guard; 100 pages is 10,000 open PRs, above the largest real repos). The returned `etag` is page 1's `ETag` only when there was exactly one page. With more pages it is `None`, because page 1's ETag cannot see changes on later pages (Review Focus #2).
+  - Query strings go in the relative path passed to `join` (`"repos/{o}/{r}/pulls?state=open&per_page=100"`). Do not reach for `RequestBuilder::query()`: reqwest 0.13 gates it behind the non-default `query` feature, which this plan does not enable.
   - `async fn get_pull(&self, owner: &str, name: &str, number: u64) -> Result<Pull, GitHubError>`
   - `async fn get_pull_diff(&self, owner: &str, name: &str, number: u64) -> Result<String, GitHubError>` uses the same URL as `get_pull` with `Accept: application/vnd.github.diff`. A 406 maps to `GitHubError::DiffTooLarge`.
 
@@ -824,7 +825,7 @@ Behavior per request:
   - Typed helpers, each a thin `call` plus a match on the body (a mismatched body is `ClientError::Protocol`): `ping() -> String`, `add_source(name, kind, host: Option<String>, api_url: Option<String>, token: Token) -> Source`, `set_token(name, token) -> ()`, `sources() -> Vec<Source>`, `remove_source(name) -> ()`, `add_repo(source, full_name) -> Repo`, `remove_repo(repo_id) -> ()`, `repos() -> Vec<RepoSummary>`, `prs(repo_id, filter) -> Vec<PullRequest>`, `pr(repo_id, number) -> PullRequest`, `diff(repo_id, number) -> String`, `refresh(Option<i64>) -> ()`, `shutdown() -> ()`. `shutdown` also treats a clean EOF after `Shutdown` was sent as `Ok(())`, since the daemon may exit before its reply is read.
   - `async fn find_repo(&self, source: &str, full_name: &str) -> Result<Repo, ClientError>` does a case-insensitive match over `repos()`. Missing is `ClientError::Api(ApiError{NotFound, "no watched repo <source> <full_name>"})`.
   - `async fn subscribe(&self) -> Result<EventStream, ClientError>` and `struct EventStream` with `async fn next(&mut self) -> Option<Result<Event, ClientError>>` (`None` when the daemon closes)
-  - `enum ClientError { NotRunning, StartFailed(String), Io(std::io::Error), Frame(FrameError), Protocol(String), Api(ApiError) }`. Connect errors `NotFound`/`ConnectionRefused` map to `NotRunning`.
+  - `enum ClientError { NotRunning, StartFailed(String), Io(std::io::Error), Frame(FrameError), Protocol(String), Api(ApiError) }` (thiserror; `Api(e)` displays as just `e.message`, which the CLI prints after `error: ` and the GUI keeps as its `String` errors). Connect errors `NotFound`/`ConnectionRefused` map to `NotRunning`.
   - `fn service_binary() -> PathBuf` returns `REPOMAN_SERVICE_BIN` if set, else `repoman-service` beside `std::env::current_exe()` if that file exists, else `"repoman-service"` (resolved through PATH)
   - `async fn connect_or_start(paths: &Paths) -> Result<Client, ClientError>` is `connect_or_start_with(paths, &service_binary())`
   - `async fn connect_or_start_with(paths: &Paths, bin: &Path) -> Result<Client, ClientError>` pings, and on `NotRunning` runs `paths.ensure_dirs()` (an error there is `StartFailed`) and spawns `bin` with `std::process::Command`. The child gets the env var `REPOMAN_HOME=<paths.home>`, so it computes the same socket path as the caller. Its stdin and stdout are null, its stderr is appended to `paths.log`, and `std::os::unix::process::CommandExt::process_group(0)` lets it outlive the caller. A detached `std::thread` calls `child.wait()` so a long-lived caller (the GUI) does not leave a zombie. It then retries the ping every 100 ms for up to 5 s. Failure is `StartFailed` with the log path in the message. Tests pass the binary path explicitly, so they never mutate the process env.
@@ -1024,7 +1025,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
 
 **Files:**
 - Modify: `Cargo.toml` (`clap = { version = "4", features = ["derive"] }`, `rpassword = "7"`)
-- Modify: `crates/repoman-cli/Cargo.toml` (deps `clap`, `rpassword`, `tokio`, `serde_json`; dev-deps `assert_cmd`, `tokio`, `repoman-core` with `test-support`)
+- Modify: `crates/repoman-cli/Cargo.toml` (deps `clap`, `rpassword`, `tokio`, `serde_json`; dev-deps `assert_cmd`, `tokio`, `wiremock`, `tempfile`, `repoman-core` with `test-support`. The tests mount their own `wiremock::Mock`s on `d.github` and need empty tempdirs, and `testing` does not re-export either crate.)
 - Modify: `crates/repoman-cli/src/main.rs`
 - Create: `crates/repoman-cli/src/args.rs` (clap types), `crates/repoman-cli/src/output.rs` (table and JSON rendering)
 - Create: `crates/repoman-cli/tests/cli.rs`
@@ -1128,15 +1129,15 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
   - `enum Screen { Repos, Prs { repo_id: i64 } }`. Task 20 adds `Pr`. Each task adds variants only when something constructs them, because `-D warnings` rejects never-constructed variants in a binary crate.
   - `enum Connection { Connecting, Connected, Disconnected(String) }`
   - `struct App { client: Option<Client>, connection: Connection, stream_up: bool, screen: Screen, filter: DraftFilter, repos: Vec<RepoSummary>, repos_loading: bool, error: Option<String> }`. Later tasks add fields.
-  - `enum Message { Connected(Result<Client, String>), Event(Event), StreamLost(String), ReposLoaded(Result<Vec<RepoSummary>, String>), FilterChanged(DraftFilter), OpenRepo(i64), Refresh, DismissError }`. Task 19 adds `Back` with the back button.
+  - `enum Message { Connected(Result<Client, String>), Event(Event), StreamLost(String), ReposLoaded(Result<Vec<RepoSummary>, String>), FilterChanged(DraftFilter), OpenRepo(i64), Refresh, Refreshed(Result<(), String>), DismissError }`. Task 19 adds `Back` with the back button.
   - `fn App::new() -> (App, Task<Message>)` starts in `Connecting` with `Task::perform(connect_or_start(..), Message::Connected)`. The filter defaults to `DraftFilter::Ready`.
   - `fn App::update(&mut self, m: Message) -> Task<Message>`:
     - `Connected(Ok)` sets `Connected` and loads repos (`repos_loading = true`). `Connected(Err(e))` sets `Disconnected(e)`.
     - `Event(Resync)` sets `stream_up = true`. `StreamLost(e)` sets `Disconnected(e)` only if `stream_up` was true (a live stream was lost), then clears `stream_up`. Otherwise it is ignored: at boot the subscription can fail while `connect_or_start` is still spawning the daemon, and that `StreamLost` may arrive after `Connected(Ok)`, which would show "disconnected" for 2 s. A failed first connect already shows `Disconnected` through `Connected(Err)`. The next `Event::Resync` from the reconnecting stream sets `Connected` and reloads the current screen. If `client` is `None` (the first connect failed and the daemon was started by hand later), `Resync` first sets `client = Some(Client::new(&Paths::from_env()?))`, and on a `Paths` error it stays `Disconnected` with that message.
     - `Event(SourcesChanged | RepoChanged | RepoRemoved | Resync)` reloads repos. `RepoRemoved` for the open repo also returns the screen to `Repos`.
     - `FilterChanged` sets the filter. The repo grid recounts with `open_count`, so no reload is needed.
-    - `OpenRepo(id)` sets `Screen::Prs { repo_id: id }`. Until Task 19 that screen renders a placeholder line. `Refresh` calls `client.refresh(None)`.
-    - Any `Err` sets `error`. `view` shows it in a banner with a dismiss button that sends `DismissError`, which clears it.
+    - `OpenRepo(id)` sets `Screen::Prs { repo_id: id }`. Until Task 19 that screen renders a placeholder line. `Refresh` runs `client.refresh(None)` through `Task::perform`, mapped to `Refreshed`. `Refreshed(Ok(()))` does nothing (the poll's events reload the grid).
+    - Any `Err` (including `Refreshed(Err)`) sets `error`. `view` shows it in a banner with a dismiss button that sends `DismissError`, which clears it.
   - `fn App::subscription(&self) -> Subscription<Message>` uses `Subscription::run(event_stream)`. `event_stream` is a free fn built on `iced::stream::channel`. It loops forever: `Client::new(&Paths::from_env()?)`, then `subscribe()`. On success it sends `Message::Event(Event::Resync)` once, then forwards each event. When the stream ends or errors it sends `Message::StreamLost`, sleeps 2 s and retries.
   - `screens::repos::view(app: &App) -> Element<Message>` shows a header with a three-way filter (`DraftFilter::ALL` as buttons or a `pick_list`), a Refresh button and a connection indicator. Below it is a wrapping grid of cards, one per `RepoSummary`, showing `source_name`, `full_name()`, `open_count(filter)` labelled "open PRs", and `last_error` in red when set. Clicking a card sends `OpenRepo(id)`. While `repos_loading` is set the header shows "Loading…" (the view must read the field, or `dead_code` fails the bin target under `-D warnings`). `ReposLoaded` clears it. The empty state reads "No watched repos. Add one with `repoman-cli repo add <source> <owner/name>`." (Task 21 adds "or the Add repo button".)
 
@@ -1172,6 +1173,7 @@ Every test that changes a GitHub answer after `seed` mounts its own mock at the 
     let mut app = connected_app();
     let _ = app.update(Message::ReposLoaded(Err("boom".into())));
     assert_eq!(app.error.as_deref(), Some("boom"));
+    // then DismissError → error None; Refreshed(Err("x")) → error Some("x")
 }
 #[test] fn resync_without_client_creates_one() {
     // app with client None and Disconnected; Event(Resync) → client.is_some(), Connected, repos_loading
@@ -1232,7 +1234,7 @@ Plus the `relative_time` test in core.
 **Interfaces:**
 - Consumes: `Client::{pr, diff}`, `diff::{parse, Diff, FileDiff, LineKind}` (Task 9), `ErrorKind::DiffTooLarge`
 - Produces:
-  - `Screen` gains `Pr { repo_id: i64, number: u64 }`. `Back` from `Pr` returns to `Prs { repo_id }`. `RepoRemoved` for the open repo returns to `Repos` from `Pr` too.
+  - `Screen` gains `Pr { repo_id: i64, number: u64 }`. `Back` from `Pr` returns to `Prs { repo_id }` and reloads the PR list (`prs_loading = true`), because the list ignores events while `Pr` is open and may be stale. `RepoRemoved` for the open repo returns to `Repos` from `Pr` too.
   - `enum DiffState { NotLoaded, Loading, Loaded(Diff), Failed(String) }`
   - `App` gains `pr: Option<PullRequest>`, `diff: DiffState` and `collapsed: HashSet<usize>` (file indexes)
   - `Message` gains `OpenPr(i64, u64)`, `PrLoaded((i64, u64), Result<PullRequest, String>)`, `DiffLoaded((i64, u64), Result<String, String>)` and `ToggleFile(usize)`
@@ -1250,7 +1252,7 @@ Plus the `relative_time` test in core.
 #[test] fn toggle_file_flips_collapse() {
     // collapsed {} → ToggleFile(0) → {0} → ToggleFile(0) → {}
 }
-#[test] fn back_from_pr_returns_to_pr_grid() { /* screen Pr{4,1}; Back → Screen::Prs{repo_id:4} */ }
+#[test] fn back_from_pr_returns_to_pr_grid() { /* screen Pr{4,1}; Back → Screen::Prs{repo_id:4} and prs_loading */ }
 #[test] fn head_moved_reloads_diff() {
     // screen Pr{4,1}, diff Loaded; Event PrChanged{4,1,HeadMoved} → diff Loading
 }
