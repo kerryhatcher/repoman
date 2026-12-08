@@ -24,6 +24,9 @@ tempfile = "3"
 reqwest = { version = "0.13", features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
 wiremock = "0.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+assert_cmd = "2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
