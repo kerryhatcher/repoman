@@ -1,6 +1,7 @@
 //! Core library for repoman.
 
 pub mod model;
+pub mod paths;
 
 /// Returns the greeting shown by the CLI.
 pub fn greeting() -> &'static str {

@@ -17,6 +17,8 @@ serde_json = "1"
 thiserror = "2"
 url = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

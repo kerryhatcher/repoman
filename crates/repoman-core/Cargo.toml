@@ -13,6 +13,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 chrono.workspace = true
+directories.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
