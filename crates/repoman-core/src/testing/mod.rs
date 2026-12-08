@@ -37,3 +37,13 @@ pub fn pull_json(number: u64, title: &str, draft: bool, head_sha: &str) -> Value
         "merged_at": null,
     })
 }
+
+/// Awaits `f` for at most 5 seconds, panicking with "timed out" if it takes longer.
+///
+/// Wrap every test await that waits on the other side of a socket or channel,
+/// so a bug fails the test instead of hanging the run.
+pub async fn within<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(5), f)
+        .await
+        .expect("timed out")
+}
