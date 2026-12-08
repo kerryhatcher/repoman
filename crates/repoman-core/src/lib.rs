@@ -5,6 +5,7 @@ pub mod diff;
 pub mod github;
 pub mod model;
 pub mod paths;
+pub mod poller;
 pub mod protocol;
 pub mod secrets;
 pub mod server;
