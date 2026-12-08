@@ -5,6 +5,7 @@ use iced::{Element, Length};
 use repoman_core::model::{DraftFilter, RepoSummary};
 
 use crate::app::{App, Connection, Message};
+use crate::screens::add_repo;
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let filters = row(DraftFilter::ALL.into_iter().map(|f| {
@@ -28,14 +29,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .into(),
     };
 
-    let mut header = row![filters, button("Refresh").on_press(Message::Refresh)].spacing(12);
+    let mut header = row![
+        filters,
+        button("Refresh").on_press(Message::Refresh),
+        button("Add repo").on_press(Message::AddRepoOpen),
+    ]
+    .spacing(12);
     if app.repos_loading {
         header = header.push(text("Loading…"));
     }
     let header = header.push(Space::new().width(Length::Fill)).push(status);
 
     let body: Element<'_, Message> = if app.repos.is_empty() {
-        text("No watched repos. Add one with `repoman-cli repo add <source> <owner/name>`.").into()
+        text("No watched repos. Add one with the Add repo button or `repoman-cli repo add <source> <owner/name>`.").into()
     } else {
         scrollable(
             row(app.repos.iter().map(|s| card(s, app.filter)))
@@ -47,7 +53,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into()
     };
 
-    column![header, body].spacing(16).into()
+    let mut page = column![header].spacing(16);
+    if app.add_repo.open {
+        page = page.push(add_repo::view(&app.add_repo));
+    }
+    page.push(body).into()
 }
 
 fn card(summary: &RepoSummary, filter: DraftFilter) -> Element<'_, Message> {

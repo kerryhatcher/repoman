@@ -8,11 +8,14 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Subscription, Task};
 use repoman_core::client::{Client, connect_or_start};
 use repoman_core::diff::{Diff, parse};
-use repoman_core::model::{DraftFilter, PrChangeKind, PullRequest, RepoSummary};
+use repoman_core::model::{
+    DraftFilter, PrChangeKind, PullRequest, Repo, RepoSummary, Source, parse_full_name,
+};
 use repoman_core::paths::Paths;
 use repoman_core::protocol::Event;
 
 use crate::screens;
+use crate::screens::add_repo::AddRepoForm;
 
 /// How long the event stream waits before reconnecting.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -61,6 +64,7 @@ pub struct App {
     pub diff: DiffState,
     /// Indexes of the diff files that are collapsed.
     pub collapsed: HashSet<usize>,
+    pub add_repo: AddRepoForm,
     pub error: Option<String>,
 }
 
@@ -85,6 +89,15 @@ pub enum Message {
     Back,
     Refresh,
     Refreshed(Result<(), String>),
+    /// Open the add-repo panel and load the sources.
+    AddRepoOpen,
+    AddRepoSources(Result<Vec<Source>, String>),
+    /// A source was picked, by name.
+    AddRepoSource(String),
+    AddRepoName(String),
+    AddRepoSubmit,
+    AddRepoDone(Result<Repo, String>),
+    AddRepoCancel,
     DismissError,
 }
 
@@ -103,6 +116,7 @@ impl App {
             pr: None,
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
+            add_repo: AddRepoForm::default(),
             error: None,
         };
         let connect = Task::perform(
@@ -230,11 +244,104 @@ impl App {
                 self.error = Some(e);
                 Task::none()
             }
+            Message::AddRepoOpen => {
+                self.add_repo.open = true;
+                self.add_repo.error = None;
+                let Some(client) = self.client.clone() else {
+                    self.add_repo.error = Some("not connected to the service".into());
+                    return Task::none();
+                };
+                Task::perform(
+                    async move { client.sources().await.map_err(|e| e.to_string()) },
+                    Message::AddRepoSources,
+                )
+            }
+            Message::AddRepoSources(result) => {
+                match result {
+                    Ok(sources) => {
+                        let form = &mut self.add_repo;
+                        let kept = form
+                            .source
+                            .as_ref()
+                            .is_some_and(|name| sources.iter().any(|s| &s.name == name));
+                        if !kept {
+                            form.source = sources.first().map(|s| s.name.clone());
+                        }
+                        form.sources = sources;
+                    }
+                    Err(e) => self.add_repo.error = Some(e),
+                }
+                Task::none()
+            }
+            Message::AddRepoSource(name) => {
+                self.add_repo.source = Some(name);
+                Task::none()
+            }
+            Message::AddRepoName(name) => {
+                self.add_repo.full_name = name;
+                self.add_repo.error = None;
+                Task::none()
+            }
+            Message::AddRepoSubmit => self.submit_add_repo(),
+            Message::AddRepoDone(result) => {
+                if !self.add_repo.open {
+                    return Task::none();
+                }
+                match result {
+                    // The repo grid refreshes from the `RepoChanged` event.
+                    Ok(_repo) => self.add_repo = AddRepoForm::default(),
+                    Err(e) => {
+                        self.add_repo.submitting = false;
+                        self.add_repo.error = Some(e);
+                    }
+                }
+                Task::none()
+            }
+            Message::AddRepoCancel => {
+                self.add_repo = AddRepoForm::default();
+                Task::none()
+            }
             Message::DismissError => {
                 self.error = None;
                 Task::none()
             }
         }
+    }
+
+    /// Validates the add-repo form locally, then sends `AddRepo`. A second
+    /// submit while one is in flight does nothing.
+    fn submit_add_repo(&mut self) -> Task<Message> {
+        let form = &mut self.add_repo;
+        if form.submitting {
+            return Task::none();
+        }
+        let Some(source) = form.source.clone() else {
+            form.error = Some("choose a source".into());
+            return Task::none();
+        };
+        let (owner, name) = match parse_full_name(form.full_name.trim()) {
+            Ok(parts) => parts,
+            Err(e) => {
+                form.error = Some(e.to_string());
+                return Task::none();
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            form.error = Some("not connected to the service".into());
+            return Task::none();
+        };
+        form.submitting = true;
+        form.error = None;
+        let full_name = format!("{owner}/{name}");
+        Task::perform(
+            async move {
+                client
+                    .add_repo(source, full_name)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::AddRepoDone,
+        )
     }
 
     fn on_event(&mut self, event: Event) -> Task<Message> {
@@ -445,6 +552,7 @@ mod tests {
             pr: None,
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
+            add_repo: AddRepoForm::default(),
             error: None,
         }
     }
@@ -748,5 +856,97 @@ mod tests {
         assert!(app.client.is_some());
         assert!(matches!(app.connection, Connection::Connected));
         assert!(app.repos_loading);
+    }
+
+    fn sample_repo() -> Repo {
+        Repo {
+            id: 1,
+            source_id: 1,
+            source_name: "gh".into(),
+            owner: "acme".into(),
+            name: "widgets".into(),
+            default_branch: "main".into(),
+            last_polled_at: None,
+            last_error: None,
+        }
+    }
+
+    fn form_app(name: &str) -> App {
+        let mut a = connected_app();
+        a.add_repo.open = true;
+        a.add_repo.source = Some("gh".into());
+        a.add_repo.full_name = name.into();
+        a
+    }
+
+    #[test]
+    fn invalid_name_is_rejected_locally() {
+        let mut a = form_app("acme");
+        let _ = a.update(Message::AddRepoSubmit);
+        assert!(a.add_repo.error.is_some());
+        assert!(!a.add_repo.submitting);
+    }
+
+    #[test]
+    fn submit_with_valid_name_marks_submitting() {
+        let mut a = form_app("acme/widgets");
+        let _ = a.update(Message::AddRepoSubmit);
+        assert!(a.add_repo.submitting);
+        assert_eq!(a.add_repo.error, None);
+    }
+
+    #[test]
+    fn server_error_keeps_form_open() {
+        let mut a = form_app("acme/widgets");
+        a.add_repo.submitting = true;
+        let _ = a.update(Message::AddRepoDone(Err("not found".into())));
+        assert!(a.add_repo.open);
+        assert_eq!(a.add_repo.error.as_deref(), Some("not found"));
+        assert!(!a.add_repo.submitting);
+    }
+
+    #[test]
+    fn success_resets_form() {
+        let mut a = form_app("acme/widgets");
+        a.add_repo.submitting = true;
+        let _ = a.update(Message::AddRepoDone(Ok(sample_repo())));
+        assert_eq!(a.add_repo, AddRepoForm::default());
+    }
+
+    #[test]
+    fn second_submit_while_submitting_is_ignored() {
+        let mut a = form_app("acme/widgets");
+        a.add_repo.submitting = true;
+        a.add_repo.full_name = "bad".into();
+        let _ = a.update(Message::AddRepoSubmit);
+        assert_eq!(a.add_repo.error, None);
+    }
+
+    #[test]
+    fn sources_preselect_first_and_keep_choice() {
+        let source = |id, name: &str| Source {
+            id,
+            name: name.into(),
+            kind: repoman_core::model::SourceKind::GitHub,
+            api_url: "https://api.github.com".parse().unwrap(),
+            login: None,
+        };
+        let mut a = connected_app();
+        let list = vec![source(1, "gh"), source(2, "emu")];
+        let _ = a.update(Message::AddRepoSources(Ok(list.clone())));
+        assert_eq!(a.add_repo.source.as_deref(), Some("gh"));
+        let _ = a.update(Message::AddRepoSource("emu".into()));
+        let _ = a.update(Message::AddRepoSources(Ok(list)));
+        assert_eq!(a.add_repo.source.as_deref(), Some("emu"));
+    }
+
+    #[test]
+    fn open_and_cancel_toggle_panel() {
+        let mut a = connected_app();
+        let _ = a.update(Message::AddRepoOpen);
+        assert!(a.add_repo.open);
+        let _ = a.update(Message::AddRepoName("x".into()));
+        let _ = a.update(Message::AddRepoCancel);
+        assert_eq!(a.add_repo, AddRepoForm::default());
     }
 }
