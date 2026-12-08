@@ -9,13 +9,15 @@ use iced::{Element, Length, Subscription, Task};
 use repoman_core::client::{Client, EventStream, connect_or_start};
 use repoman_core::diff::{Diff, parse};
 use repoman_core::model::{
-    DraftFilter, PrChangeKind, PullRequest, Repo, RepoSummary, Source, parse_full_name,
+    DraftFilter, PrChangeKind, PullRequest, Repo, RepoSummary, Source, SourceKind, parse_full_name,
 };
 use repoman_core::paths::Paths;
 use repoman_core::protocol::Event;
+use repoman_core::secrets::Token;
 
 use crate::screens;
 use crate::screens::add_repo::AddRepoForm;
+use crate::screens::add_source::AddSourceForm;
 
 /// How long the event stream waits before reconnecting.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -67,6 +69,7 @@ pub struct App {
     /// Indexes of the diff files that are collapsed.
     pub collapsed: HashSet<usize>,
     pub add_repo: AddRepoForm,
+    pub add_source: AddSourceForm,
     pub error: Option<String>,
 }
 
@@ -100,6 +103,17 @@ pub enum Message {
     AddRepoSubmit,
     AddRepoDone(Result<Repo, String>),
     AddRepoCancel,
+    /// Open the add-source panel.
+    AddSourceOpen,
+    AddSourceName(String),
+    AddSourceKind(SourceKind),
+    AddSourceHost(String),
+    AddSourceApiUrl(String),
+    /// The typed token. `Token` keeps it out of `Debug` output.
+    AddSourceToken(Token),
+    AddSourceSubmit,
+    AddSourceDone(Result<Source, String>),
+    AddSourceCancel,
     DismissError,
 }
 
@@ -120,6 +134,7 @@ impl App {
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
             add_repo: AddRepoForm::default(),
+            add_source: AddSourceForm::default(),
             error: None,
         };
         let connect = Task::perform(
@@ -257,14 +272,11 @@ impl App {
             Message::AddRepoOpen => {
                 self.add_repo.open = true;
                 self.add_repo.error = None;
-                let Some(client) = self.client.clone() else {
+                if self.client.is_none() {
                     self.add_repo.error = Some("not connected to the service".into());
                     return Task::none();
-                };
-                Task::perform(
-                    async move { client.sources().await.map_err(|e| e.to_string()) },
-                    Message::AddRepoSources,
-                )
+                }
+                self.load_sources()
             }
             Message::AddRepoSources(result) => {
                 match result {
@@ -311,6 +323,58 @@ impl App {
                 self.add_repo = AddRepoForm::default();
                 Task::none()
             }
+            Message::AddSourceOpen => {
+                self.add_source.open = true;
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceName(name) => {
+                self.add_source.name = name;
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceKind(kind) => {
+                self.add_source.kind = Some(kind);
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceHost(host) => {
+                self.add_source.host = host;
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceApiUrl(url) => {
+                self.add_source.api_url = url;
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceToken(token) => {
+                self.add_source.token = token.expose().to_owned();
+                self.add_source.error = None;
+                Task::none()
+            }
+            Message::AddSourceSubmit => self.submit_add_source(),
+            Message::AddSourceDone(result) => {
+                if !self.add_source.open {
+                    return Task::none();
+                }
+                match result {
+                    // The repo grid refreshes from the `SourcesChanged` event.
+                    Ok(_source) => {
+                        self.add_source = AddSourceForm::default();
+                        self.load_sources()
+                    }
+                    Err(e) => {
+                        self.add_source.submitting = false;
+                        self.add_source.error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::AddSourceCancel => {
+                self.add_source = AddSourceForm::default();
+                Task::none()
+            }
             Message::DismissError => {
                 self.error = None;
                 Task::none()
@@ -351,6 +415,49 @@ impl App {
                     .map_err(|e| e.to_string())
             },
             Message::AddRepoDone,
+        )
+    }
+
+    /// Reloads the sources the add-repo panel offers.
+    fn load_sources(&self) -> Task<Message> {
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { client.sources().await.map_err(|e| e.to_string()) },
+            Message::AddRepoSources,
+        )
+    }
+
+    /// Checks the add-source form locally, then sends `AddSource`; the daemon
+    /// validates it and verifies the token. A second submit while one is in
+    /// flight does nothing.
+    fn submit_add_source(&mut self) -> Task<Message> {
+        let form = &mut self.add_source;
+        if form.submitting {
+            return Task::none();
+        }
+        let req = match form.request() {
+            Ok(req) => req,
+            Err(e) => {
+                form.error = Some(e);
+                return Task::none();
+            }
+        };
+        let Some(client) = self.client.clone() else {
+            form.error = Some("not connected to the service".into());
+            return Task::none();
+        };
+        form.submitting = true;
+        form.error = None;
+        Task::perform(
+            async move {
+                client
+                    .add_source(req.name, req.kind, req.host, req.api_url, req.token)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::AddSourceDone,
         )
     }
 
@@ -557,6 +664,7 @@ mod tests {
     use repoman_core::model::{DraftFilter, PrChange, PrChangeKind, PrState, PullRequest};
     use repoman_core::paths::Paths;
     use repoman_core::protocol::Event;
+    use repoman_core::secrets::Token;
 
     use super::*;
 
@@ -576,6 +684,7 @@ mod tests {
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
             add_repo: AddRepoForm::default(),
+            add_source: AddSourceForm::default(),
             error: None,
         }
     }
@@ -1032,5 +1141,127 @@ mod tests {
         let _ = a.update(Message::AddRepoName("x".into()));
         let _ = a.update(Message::AddRepoCancel);
         assert_eq!(a.add_repo, AddRepoForm::default());
+    }
+
+    fn source_app() -> App {
+        let mut a = connected_app();
+        a.add_source.open = true;
+        a.add_source.name = "work".into();
+        a.add_source.kind = Some(SourceKind::GitHub);
+        a.add_source.token = "ghp_secret123".into();
+        a
+    }
+
+    #[test]
+    fn add_source_open_shows_panel() {
+        let mut a = connected_app();
+        let _ = a.update(Message::AddSourceOpen);
+        assert!(a.add_source.open);
+    }
+
+    #[test]
+    fn add_source_empty_name_is_rejected_without_a_request() {
+        let mut a = source_app();
+        a.add_source.name = "  ".into();
+        let task = a.update(Message::AddSourceSubmit);
+        assert_eq!(task.units(), 0);
+        assert!(a.add_source.error.is_some());
+        assert!(!a.add_source.submitting);
+    }
+
+    #[test]
+    fn add_source_empty_token_is_rejected_without_a_request() {
+        let mut a = source_app();
+        a.add_source.token.clear();
+        let task = a.update(Message::AddSourceSubmit);
+        assert_eq!(task.units(), 0);
+        assert!(a.add_source.error.is_some());
+        assert!(!a.add_source.submitting);
+    }
+
+    #[test]
+    fn add_source_submit_marks_submitting_and_second_submit_is_a_noop() {
+        let mut a = source_app();
+        let task = a.update(Message::AddSourceSubmit);
+        assert_eq!(task.units(), 1);
+        assert!(a.add_source.submitting);
+        a.add_source.name.clear();
+        let task = a.update(Message::AddSourceSubmit);
+        assert_eq!(task.units(), 0);
+        assert_eq!(a.add_source.error, None);
+    }
+
+    #[test]
+    fn add_source_submit_without_a_client_reports_not_connected() {
+        let mut a = source_app();
+        a.client = None;
+        let task = a.update(Message::AddSourceSubmit);
+        assert_eq!(task.units(), 0);
+        assert!(a.add_source.error.is_some());
+        assert!(!a.add_source.submitting);
+    }
+
+    #[test]
+    fn add_source_success_resets_the_form_and_reloads_sources() {
+        let mut a = source_app();
+        a.add_source.submitting = true;
+        let task = a.update(Message::AddSourceDone(Ok(sample_source("work"))));
+        assert_eq!(a.add_source, AddSourceForm::default());
+        assert_eq!(task.units(), 1);
+    }
+
+    #[test]
+    fn add_source_error_keeps_the_typed_values() {
+        let mut a = source_app();
+        a.add_source.submitting = true;
+        let task = a.update(Message::AddSourceDone(Err("token rejected".into())));
+        assert_eq!(task.units(), 0);
+        assert!(a.add_source.open);
+        assert!(!a.add_source.submitting);
+        assert_eq!(a.add_source.error.as_deref(), Some("token rejected"));
+        assert_eq!(a.add_source.name, "work");
+        assert_eq!(a.add_source.token, "ghp_secret123");
+    }
+
+    #[test]
+    fn add_source_cancel_resets_the_form() {
+        let mut a = source_app();
+        let _ = a.update(Message::AddSourceCancel);
+        assert_eq!(a.add_source, AddSourceForm::default());
+    }
+
+    #[test]
+    fn add_source_editing_a_field_clears_the_error() {
+        let mut a = source_app();
+        a.add_source.error = Some("bad".into());
+        let _ = a.update(Message::AddSourceName("x".into()));
+        assert_eq!(a.add_source.error, None);
+        a.add_source.error = Some("bad".into());
+        let _ = a.update(Message::AddSourceToken(Token::new("t")));
+        assert_eq!(a.add_source.token, "t");
+        assert_eq!(a.add_source.error, None);
+    }
+
+    #[test]
+    fn add_source_messages_do_not_debug_print_the_token() {
+        let msg = Message::AddSourceToken(Token::new("ghp_secret123"));
+        assert!(!format!("{msg:?}").contains("ghp_secret123"));
+    }
+
+    #[test]
+    fn add_source_kind_changes_are_stored() {
+        let mut a = source_app();
+        let _ = a.update(Message::AddSourceKind(SourceKind::Ghes));
+        assert_eq!(a.add_source.kind, Some(SourceKind::Ghes));
+    }
+
+    fn sample_source(name: &str) -> Source {
+        Source {
+            id: 1,
+            name: name.into(),
+            kind: SourceKind::GitHub,
+            api_url: "https://api.github.com/".parse().unwrap(),
+            login: None,
+        }
     }
 }

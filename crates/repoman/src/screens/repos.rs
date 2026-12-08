@@ -5,7 +5,7 @@ use iced::{Element, Length};
 use repoman_core::model::{DraftFilter, RepoSummary};
 
 use crate::app::{App, Connection, Message};
-use crate::screens::add_repo;
+use crate::screens::{add_repo, add_source};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let filters = row(DraftFilter::ALL.into_iter().map(|f| {
@@ -33,6 +33,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         filters,
         button("Refresh").on_press(Message::Refresh),
         button("Add repo").on_press(Message::AddRepoOpen),
+        button("Add source").on_press(Message::AddSourceOpen),
     ]
     .spacing(12);
     if app.repos_loading {
@@ -56,6 +57,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut page = column![header].spacing(16);
     if app.add_repo.open {
         page = page.push(add_repo::view(&app.add_repo));
+    }
+    if app.add_source.open {
+        page = page.push(add_source::view(&app.add_source));
     }
     page.push(body).into()
 }

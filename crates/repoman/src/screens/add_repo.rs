@@ -6,7 +6,7 @@ use repoman_core::model::Source;
 
 use crate::app::Message;
 
-/// State of the add-repo panel. Sources and tokens are added with the CLI.
+/// State of the add-repo panel. Sources are added in the add-source panel.
 #[derive(Debug, Default, PartialEq)]
 pub struct AddRepoForm {
     pub open: bool,
@@ -21,8 +21,7 @@ pub struct AddRepoForm {
     pub error: Option<String>,
 }
 
-const ADD_SOURCE_HINT: &str =
-    "Add a source first: `repoman-cli source add <name> --kind github|emu|ghes`";
+const ADD_SOURCE_HINT: &str = "Add a source first.";
 
 /// What the panel says when there are no sources to pick from.
 #[derive(Debug, PartialEq)]
@@ -41,9 +40,14 @@ fn empty_notice(form: &AddRepoForm) -> EmptyNotice<'_> {
 
 pub fn view(form: &AddRepoForm) -> Element<'_, Message> {
     if form.sources.is_empty() {
-        let notice = match empty_notice(form) {
-            EmptyNotice::Error(e) => text(e).style(text::danger),
-            EmptyNotice::AddSource => text(ADD_SOURCE_HINT),
+        let notice: Element<'_, Message> = match empty_notice(form) {
+            EmptyNotice::Error(e) => text(e).style(text::danger).into(),
+            EmptyNotice::AddSource => row![
+                text(ADD_SOURCE_HINT),
+                button("Add source…").on_press(Message::AddSourceOpen),
+            ]
+            .spacing(8)
+            .into(),
         };
         return column![notice, button("Cancel").on_press(Message::AddRepoCancel)]
             .spacing(8)
