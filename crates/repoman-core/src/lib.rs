@@ -2,6 +2,7 @@
 
 pub mod model;
 pub mod paths;
+pub mod secrets;
 pub mod store;
 
 /// Returns the greeting shown by the CLI.

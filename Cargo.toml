@@ -19,6 +19,7 @@ url = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 rusqlite = { version = "0.43", features = ["bundled", "chrono", "fallible_uint"] }
+keyring = "4"
 tempfile = "3"
 
 [workspace.lints.rust]

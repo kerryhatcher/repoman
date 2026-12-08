@@ -15,6 +15,7 @@ url.workspace = true
 chrono.workspace = true
 directories.workspace = true
 rusqlite.workspace = true
+keyring.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
