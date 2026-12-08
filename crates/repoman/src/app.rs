@@ -6,7 +6,7 @@ use std::time::Duration;
 use iced::futures::{SinkExt, Stream};
 use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Subscription, Task};
-use repoman_core::client::{Client, connect_or_start};
+use repoman_core::client::{Client, EventStream, connect_or_start};
 use repoman_core::diff::{Diff, parse};
 use repoman_core::model::{
     DraftFilter, PrChangeKind, PullRequest, Repo, RepoSummary, Source, parse_full_name,
@@ -61,6 +61,8 @@ pub struct App {
     pub prs_loading: bool,
     /// The open PR, once loaded.
     pub pr: Option<PullRequest>,
+    /// Why the open PR failed to load, shown in place of "Loading PR…".
+    pub pr_error: Option<String>,
     pub diff: DiffState,
     /// Indexes of the diff files that are collapsed.
     pub collapsed: HashSet<usize>,
@@ -76,8 +78,8 @@ pub enum Message {
     ReposLoaded(Result<Vec<RepoSummary>, String>),
     FilterChanged(DraftFilter),
     OpenRepo(i64),
-    /// The PRs of one repo (by id) finished loading.
-    PrsLoaded(i64, Result<Vec<PullRequest>, String>),
+    /// The PRs of one repo (by id), fetched with this filter, finished loading.
+    PrsLoaded(i64, DraftFilter, Result<Vec<PullRequest>, String>),
     /// Open one PR: repo id and PR number.
     OpenPr(i64, u64),
     /// The PR keyed by `(repo_id, number)` finished loading.
@@ -114,6 +116,7 @@ impl App {
             prs: Vec::new(),
             prs_loading: false,
             pr: None,
+            pr_error: None,
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
             add_repo: AddRepoForm::default(),
@@ -165,8 +168,10 @@ impl App {
                 self.prs.clear();
                 self.load_prs()
             }
-            Message::PrsLoaded(repo_id, result) => {
-                if !matches!(self.screen, Screen::Prs { repo_id: open } if open == repo_id) {
+            Message::PrsLoaded(repo_id, filter, result) => {
+                let open = matches!(self.screen, Screen::Prs { repo_id: open } if open == repo_id);
+                // A reply for a filter the user has since changed is stale.
+                if !open || filter != self.filter {
                     return Task::none();
                 }
                 self.prs_loading = false;
@@ -186,8 +191,13 @@ impl App {
                     return Task::none();
                 }
                 match result {
-                    Ok(pr) => self.pr = Some(pr),
-                    Err(e) => self.error = Some(e),
+                    Ok(pr) => {
+                        self.pr = Some(pr);
+                        self.pr_error = None;
+                    }
+                    // A failed reload of a PR on screen goes to the banner.
+                    Err(e) if self.pr.is_some() => self.error = Some(e),
+                    Err(e) => self.pr_error = Some(e),
                 }
                 Task::none()
             }
@@ -421,7 +431,7 @@ impl App {
         let filter = self.filter;
         Task::perform(
             async move { client.prs(repo_id, filter).await.map_err(|e| e.to_string()) },
-            move |result| Message::PrsLoaded(repo_id, result),
+            move |result| Message::PrsLoaded(repo_id, filter, result),
         )
     }
 
@@ -436,6 +446,7 @@ impl App {
     /// Forgets the open PR's data.
     fn close_pr(&mut self) {
         self.pr = None;
+        self.pr_error = None;
         self.diff = DiffState::NotLoaded;
         self.collapsed.clear();
     }
@@ -500,13 +511,18 @@ impl App {
 }
 
 /// Forwards daemon events forever, reconnecting after a loss.
+///
+/// Each reconnect starts the service if it is not running. That revives a
+/// service someone stopped by hand (`repoman-cli service stop`) while the GUI
+/// is open; for a GUI that is the right trade, since a window that shows
+/// "disconnected" until it is restarted is worse.
 fn event_stream() -> impl Stream<Item = Message> {
     iced::stream::channel(100, async |mut out| {
         loop {
             let lost = match Paths::from_env() {
                 Err(e) => e.to_string(),
-                Ok(paths) => match Client::new(&paths).subscribe().await {
-                    Err(e) => e.to_string(),
+                Ok(paths) => match subscribe_or_start(&paths).await {
+                    Err(e) => e,
                     Ok(mut events) => {
                         let _ = out.send(Message::Event(Event::Resync)).await;
                         loop {
@@ -525,6 +541,12 @@ fn event_stream() -> impl Stream<Item = Message> {
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
     })
+}
+
+/// Connects to the service, starting it if needed, and subscribes.
+async fn subscribe_or_start(paths: &Paths) -> Result<EventStream, String> {
+    let client = connect_or_start(paths).await.map_err(|e| e.to_string())?;
+    client.subscribe().await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -550,6 +572,7 @@ mod tests {
             prs: Vec::new(),
             prs_loading: false,
             pr: None,
+            pr_error: None,
             diff: DiffState::NotLoaded,
             collapsed: HashSet::new(),
             add_repo: AddRepoForm::default(),
@@ -622,8 +645,43 @@ mod tests {
         let mut a = pr_screen_app();
         let _ = a.update(Message::PrLoaded((4, 1), Ok(sample_pr(4))));
         assert_eq!(a.pr.as_ref().map(|p| p.number), Some(1));
+    }
+
+    #[test]
+    fn failed_pr_load_replaces_loading_text() {
+        let mut a = pr_screen_app();
         let _ = a.update(Message::PrLoaded((4, 1), Err("gone".into())));
-        assert_eq!(a.error.as_deref(), Some("gone"));
+        assert_eq!(a.pr_error.as_deref(), Some("gone"));
+        assert!(a.pr.is_none());
+        // A later success clears it; leaving the PR forgets it.
+        let _ = a.update(Message::PrLoaded((4, 1), Ok(sample_pr(4))));
+        assert_eq!(a.pr_error, None);
+        // A failed reload keeps the PR and shows the banner.
+        let _ = a.update(Message::PrLoaded((4, 1), Err("again".into())));
+        assert!(a.pr.is_some());
+        assert_eq!(a.error.as_deref(), Some("again"));
+        a.pr = None;
+        let _ = a.update(Message::PrLoaded((4, 1), Err("gone".into())));
+        let _ = a.update(Message::Back);
+        assert_eq!(a.pr_error, None);
+    }
+
+    #[test]
+    fn prs_loaded_for_an_old_filter_is_dropped() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        let _ = a.update(Message::FilterChanged(DraftFilter::Both));
+        let _ = a.update(Message::FilterChanged(DraftFilter::Draft));
+        // The Both reply arrives after the switch to Draft.
+        let _ = a.update(Message::PrsLoaded(
+            4,
+            DraftFilter::Both,
+            Ok(vec![sample_pr(4)]),
+        ));
+        assert!(a.prs.is_empty());
+        assert!(a.prs_loading);
+        let _ = a.update(Message::PrsLoaded(4, DraftFilter::Draft, Ok(vec![])));
+        assert!(!a.prs_loading);
     }
 
     #[test]
@@ -779,9 +837,17 @@ mod tests {
         let mut a = connected_app();
         a.screen = Screen::Prs { repo_id: 4 };
         a.prs_loading = true;
-        let _ = a.update(Message::PrsLoaded(9, Ok(vec![sample_pr(9)])));
+        let _ = a.update(Message::PrsLoaded(
+            9,
+            DraftFilter::Ready,
+            Ok(vec![sample_pr(9)]),
+        ));
         assert!(a.prs.is_empty());
-        let _ = a.update(Message::PrsLoaded(4, Ok(vec![sample_pr(4)])));
+        let _ = a.update(Message::PrsLoaded(
+            4,
+            DraftFilter::Ready,
+            Ok(vec![sample_pr(4)]),
+        ));
         assert_eq!(a.prs.len(), 1);
         assert!(!a.prs_loading);
     }

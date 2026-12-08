@@ -12,13 +12,12 @@ const BODY_MAX_HEIGHT: f32 = 200.0;
 pub fn view(app: &App, number: u64) -> Element<'_, Message> {
     let back = button("Back").on_press(Message::Back);
     let Some(pr) = &app.pr else {
+        let status = match &app.pr_error {
+            Some(e) => text(e).style(text::danger),
+            None => text("Loading PR…"),
+        };
         return column![
-            row![
-                back,
-                text(format!("#{number}")).size(18),
-                text("Loading PR…")
-            ]
-            .spacing(12),
+            row![back, text(format!("#{number}")).size(18), status].spacing(12),
             diff::view(&app.diff, &app.collapsed),
         ]
         .spacing(12)
