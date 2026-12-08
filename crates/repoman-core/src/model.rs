@@ -207,6 +207,18 @@ pub struct PrChange {
     pub kind: PrChangeKind,
 }
 
+/// A short "how long ago" label such as `"3h ago"`. Times in the future read as
+/// `"just now"`.
+pub fn relative_time(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - t).num_seconds();
+    match secs {
+        s if s < 60 => "just now".to_string(),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s if s < 86400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86400),
+    }
+}
+
 const GITHUB_API: &str = "https://api.github.com/";
 
 /// Builds the API base URL for a source. An override replaces the derived URL
@@ -303,6 +315,16 @@ pub fn parse_full_name(s: &str) -> Result<(String, String), ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_time_buckets() {
+        let now = Utc::now();
+        let ago = |s: i64| relative_time(now - chrono::Duration::seconds(s), now);
+        assert_eq!(ago(10), "just now");
+        assert_eq!(ago(5 * 60), "5m ago");
+        assert_eq!(ago(3 * 3600), "3h ago");
+        assert_eq!(ago(2 * 86400), "2d ago");
+    }
 
     fn sample_repo() -> Repo {
         Repo {

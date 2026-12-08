@@ -6,7 +6,7 @@ use iced::futures::{SinkExt, Stream};
 use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Subscription, Task};
 use repoman_core::client::{Client, connect_or_start};
-use repoman_core::model::{DraftFilter, RepoSummary};
+use repoman_core::model::{DraftFilter, PullRequest, RepoSummary};
 use repoman_core::paths::Paths;
 use repoman_core::protocol::Event;
 
@@ -39,6 +39,8 @@ pub struct App {
     pub filter: DraftFilter,
     pub repos: Vec<RepoSummary>,
     pub repos_loading: bool,
+    pub prs: Vec<PullRequest>,
+    pub prs_loading: bool,
     pub error: Option<String>,
 }
 
@@ -50,6 +52,9 @@ pub enum Message {
     ReposLoaded(Result<Vec<RepoSummary>, String>),
     FilterChanged(DraftFilter),
     OpenRepo(i64),
+    /// The PRs of one repo (by id) finished loading.
+    PrsLoaded(i64, Result<Vec<PullRequest>, String>),
+    Back,
     Refresh,
     Refreshed(Result<(), String>),
     DismissError,
@@ -65,6 +70,8 @@ impl App {
             filter: DraftFilter::Ready,
             repos: Vec::new(),
             repos_loading: false,
+            prs: Vec::new(),
+            prs_loading: false,
             error: None,
         };
         let connect = Task::perform(
@@ -106,10 +113,33 @@ impl App {
             }
             Message::FilterChanged(filter) => {
                 self.filter = filter;
-                Task::none()
+                self.load_prs()
             }
             Message::OpenRepo(repo_id) => {
                 self.screen = Screen::Prs { repo_id };
+                self.prs.clear();
+                self.load_prs()
+            }
+            Message::PrsLoaded(repo_id, result) => {
+                if !matches!(self.screen, Screen::Prs { repo_id: open } if open == repo_id) {
+                    return Task::none();
+                }
+                self.prs_loading = false;
+                match result {
+                    Ok(prs) => self.prs = prs,
+                    Err(e) => self.error = Some(e),
+                }
+                Task::none()
+            }
+            Message::Back => {
+                match self.screen {
+                    Screen::Prs { .. } => {
+                        self.screen = Screen::Repos;
+                        self.prs.clear();
+                        self.prs_loading = false;
+                    }
+                    Screen::Repos => {}
+                }
                 Task::none()
             }
             Message::Refresh => match self.client.clone() {
@@ -145,16 +175,25 @@ impl App {
                 }
                 self.stream_up = true;
                 self.connection = Connection::Connected;
-                self.load_repos()
+                Task::batch([self.load_repos(), self.load_prs()])
             }
             Event::RepoRemoved { repo_id } => {
                 if matches!(self.screen, Screen::Prs { repo_id: open } if open == repo_id) {
                     self.screen = Screen::Repos;
+                    self.prs.clear();
+                    self.prs_loading = false;
                 }
                 self.load_repos()
             }
             Event::SourcesChanged | Event::RepoChanged { .. } => self.load_repos(),
-            Event::PrChanged { .. } | Event::PollFailed { .. } => Task::none(),
+            Event::PrChanged { change } => {
+                if matches!(self.screen, Screen::Prs { repo_id } if repo_id == change.repo_id) {
+                    self.load_prs()
+                } else {
+                    Task::none()
+                }
+            }
+            Event::PollFailed { .. } => Task::none(),
         }
     }
 
@@ -170,10 +209,27 @@ impl App {
         )
     }
 
+    /// Fetches the open repo's PRs with the current filter. Does nothing
+    /// unless the PR screen is showing.
+    fn load_prs(&mut self) -> Task<Message> {
+        let Screen::Prs { repo_id } = self.screen else {
+            return Task::none();
+        };
+        let Some(client) = self.client.clone() else {
+            return Task::none();
+        };
+        self.prs_loading = true;
+        let filter = self.filter;
+        Task::perform(
+            async move { client.prs(repo_id, filter).await.map_err(|e| e.to_string()) },
+            move |result| Message::PrsLoaded(repo_id, result),
+        )
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let screen = match &self.screen {
             Screen::Repos => screens::repos::view(self),
-            Screen::Prs { repo_id } => text(format!("Pull requests for repo {repo_id}")).into(),
+            Screen::Prs { repo_id } => screens::prs::view(self, *repo_id),
         };
         let mut page = column![].spacing(12).padding(16);
         if let Some(e) = &self.error {
@@ -230,7 +286,7 @@ mod tests {
     use std::path::Path;
 
     use repoman_core::client::Client;
-    use repoman_core::model::DraftFilter;
+    use repoman_core::model::{DraftFilter, PrChange, PrChangeKind, PrState, PullRequest};
     use repoman_core::paths::Paths;
     use repoman_core::protocol::Event;
 
@@ -245,8 +301,103 @@ mod tests {
             filter: DraftFilter::Ready,
             repos: Vec::new(),
             repos_loading: false,
+            prs: Vec::new(),
+            prs_loading: false,
             error: None,
         }
+    }
+
+    fn sample_pr(repo_id: i64) -> PullRequest {
+        let now = chrono::Utc::now();
+        PullRequest {
+            repo_id,
+            number: 1,
+            title: "t".into(),
+            author: "a".into(),
+            state: PrState::Open,
+            draft: false,
+            head_sha: "abcdef1234".into(),
+            head_ref: "h".into(),
+            base_ref: "main".into(),
+            body: None,
+            html_url: "https://example.com".into(),
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+            merged_at: None,
+        }
+    }
+
+    #[test]
+    fn opening_repo_loads_prs() {
+        let mut a = connected_app();
+        let _ = a.update(Message::OpenRepo(4));
+        assert!(matches!(a.screen, Screen::Prs { repo_id: 4 }) && a.prs_loading);
+    }
+
+    #[test]
+    fn filter_change_on_pr_screen_reloads() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        let _ = a.update(Message::FilterChanged(DraftFilter::Both));
+        assert!(a.prs_loading);
+        assert_eq!(a.filter, DraftFilter::Both);
+    }
+
+    #[test]
+    fn pr_event_for_open_repo_reloads() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        let change = PrChange {
+            repo_id: 4,
+            number: 1,
+            kind: PrChangeKind::Updated,
+        };
+        let _ = a.update(Message::Event(Event::PrChanged { change }));
+        assert!(a.prs_loading);
+    }
+
+    #[test]
+    fn pr_event_for_other_repo_is_ignored() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        let change = PrChange {
+            repo_id: 5,
+            number: 1,
+            kind: PrChangeKind::Updated,
+        };
+        let _ = a.update(Message::Event(Event::PrChanged { change }));
+        assert!(!a.prs_loading);
+    }
+
+    #[test]
+    fn resync_on_pr_screen_reloads_prs() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        let _ = a.update(Message::Event(Event::Resync));
+        assert!(a.prs_loading);
+    }
+
+    #[test]
+    fn stale_pr_response_is_dropped() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        a.prs_loading = true;
+        let _ = a.update(Message::PrsLoaded(9, Ok(vec![sample_pr(9)])));
+        assert!(a.prs.is_empty());
+        let _ = a.update(Message::PrsLoaded(4, Ok(vec![sample_pr(4)])));
+        assert_eq!(a.prs.len(), 1);
+        assert!(!a.prs_loading);
+    }
+
+    #[test]
+    fn back_from_prs_returns_to_grid() {
+        let mut a = connected_app();
+        a.screen = Screen::Prs { repo_id: 4 };
+        a.prs = vec![sample_pr(4)];
+        let _ = a.update(Message::Back);
+        assert!(matches!(a.screen, Screen::Repos));
+        assert!(a.prs.is_empty());
     }
 
     #[test]
