@@ -35,3 +35,4 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+significant_drop_in_scrutinee = "warn"

@@ -106,7 +106,11 @@ pub fn next_due(
 ///
 /// A repo that no longer exists gives `Ok(Gone)` with no request and no event.
 pub async fn poll_repo(service: &Service, repo_id: i64) -> Result<PollOutcome, PollError> {
-    let repo = match service.store().repo(repo_id) {
+    // Bind every store result before matching on it: a guard in a match
+    // scrutinee lives to the end of the match, and an arm that locks the
+    // store again would deadlock.
+    let found = service.store().repo(repo_id);
+    let repo = match found {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(PollOutcome::Gone),
         Err(e) => return Err(PollError::Failed(e.to_string())),
@@ -121,7 +125,8 @@ pub async fn poll_repo(service: &Service, repo_id: i64) -> Result<PollOutcome, P
     {
         return Err(PollError::RateLimited { until: rl.reset_at });
     }
-    let stored_etag = match service.store().repo_etag(repo_id) {
+    let stored = service.store().repo_etag(repo_id);
+    let stored_etag = match stored {
         Ok(e) => e,
         Err(e) => return store_failed(service, repo_id, e),
     };
